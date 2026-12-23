@@ -14,6 +14,7 @@ Usage:
 """
 
 import asyncio
+import atexit
 import json
 import uuid
 import hashlib
@@ -665,6 +666,48 @@ class EmbeddingEngine:
     @property
     def method(self) -> str:
         return self._backend if (self._backend and self._alive() and not self._load_failed) else "jaccard-fallback"
+
+
+# One embedding engine per process, shared by every MCP session.
+#
+# The MCP SDK enters the server lifespan once per session, and over streamable-http every
+# connected client is a session. An engine per lifespan therefore meant one worker process,
+# and one copy of the model (a few hundred MB), per connected client: a handful of users
+# would exhaust a 1 GiB instance. Sharing it also lets a later session reuse a model that an
+# earlier one already loaded. Over stdio there is a single session, so nothing changes.
+#
+# The engine is safe to share: requests to the worker are serialized by its lock, a single
+# startup attempt runs at a time, and a worker stopped for idleness restarts on demand.
+# One consequence of sharing: a failure that makes the engine give up on the worker
+# (``_load_failed``) now holds for every session until the process restarts.
+_shared_embeddings: Optional[EmbeddingEngine] = None
+_shared_embeddings_lock = threading.Lock()
+
+
+def _get_shared_embeddings() -> EmbeddingEngine:
+    """The process-wide engine. Creating it is cheap: the worker starts on first use."""
+    global _shared_embeddings
+    with _shared_embeddings_lock:
+        if _shared_embeddings is None:
+            _shared_embeddings = EmbeddingEngine()
+        return _shared_embeddings
+
+
+def _close_shared_embeddings() -> None:
+    """Stop the worker when the process shuts down.
+
+    Never called when a session ends: other sessions are still using the engine, and the
+    next one would pay for loading the model again.
+    """
+    global _shared_embeddings
+    with _shared_embeddings_lock:
+        engine, _shared_embeddings = _shared_embeddings, None
+    if engine is not None:
+        engine.close()
+
+
+# Backstop for exits that do not go through main()'s own cleanup.
+atexit.register(_close_shared_embeddings)
 
 
 # =============================================================================
@@ -2377,7 +2420,8 @@ async def app_lifespan(app):
     if user_email:
         user_email_hash = hashlib.sha256(user_email.lower().strip().encode()).hexdigest()
 
-    embeddings = EmbeddingEngine()
+    # Shared by all sessions of this process; see _get_shared_embeddings.
+    embeddings = _get_shared_embeddings()
     if _warmup_enabled():
         embeddings.warm_up()
     literature = OpenAlexClient(mailto=user_email or None)
@@ -2397,7 +2441,7 @@ async def app_lifespan(app):
         "github_client": github_client,
     }
     github_client.close()
-    embeddings.close()
+    # The embedding engine outlives the session: main() closes it at process shutdown.
     if db:
         db.close()
     if datastore:
@@ -7747,55 +7791,59 @@ def main():
     else:
         _logger.info("Firestore mode — skipping SQLite init")
 
-    # Determine transport: --http flag or PORT env var (Cloud Run)
-    port_env = os.environ.get("PORT")
-    if "--http" in sys.argv:
-        port_idx = sys.argv.index("--http") + 1
-        port = int(sys.argv[port_idx]) if port_idx < len(sys.argv) else 8000
-        mcp.settings.port = port
-        _logger.info("Starting streamable-http on port %d", port)
-        mcp.run(transport="streamable-http")
-    elif port_env:
-        # Cloud Run: PORT env var set automatically, bind to 0.0.0.0
-        from mcp.server.transport_security import TransportSecuritySettings
+    try:
+        # Determine transport: --http flag or PORT env var (Cloud Run)
+        port_env = os.environ.get("PORT")
+        if "--http" in sys.argv:
+            port_idx = sys.argv.index("--http") + 1
+            port = int(sys.argv[port_idx]) if port_idx < len(sys.argv) else 8000
+            mcp.settings.port = port
+            _logger.info("Starting streamable-http on port %d", port)
+            mcp.run(transport="streamable-http")
+        elif port_env:
+            # Cloud Run: PORT env var set automatically, bind to 0.0.0.0
+            from mcp.server.transport_security import TransportSecuritySettings
 
-        # Re-enable DNS-rebinding protection with an explicit allow-list. Hosts can be
-        # overridden via RESEARCH_MATCH_ALLOWED_HOSTS (comma-separated) for other deployments.
-        allowed_hosts = [
-            h.strip() for h in os.environ.get(
-                "RESEARCH_MATCH_ALLOWED_HOSTS",
-                "research-match-77626397872.us-central1.run.app,*.run.app,localhost,127.0.0.1",
-            ).split(",") if h.strip()
-        ]
-        mcp.settings.host = "0.0.0.0"
-        mcp.settings.port = int(port_env)
-        mcp.settings.transport_security = TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=allowed_hosts,
-            allowed_origins=["https://*", "http://localhost:*", "http://127.0.0.1:*"],
-        )
-        if _oauth_provider is not None:
-            _logger.info(
-                "Starting streamable-http on 0.0.0.0:%s (hosted mode, OAuth sign-in with Google, "
-                "issuer %s).", port_env, _oauth_provider.config.public_url,
+            # Re-enable DNS-rebinding protection with an explicit allow-list. Hosts can be
+            # overridden via RESEARCH_MATCH_ALLOWED_HOSTS (comma-separated) for other deployments.
+            allowed_hosts = [
+                h.strip() for h in os.environ.get(
+                    "RESEARCH_MATCH_ALLOWED_HOSTS",
+                    "research-match-77626397872.us-central1.run.app,*.run.app,localhost,127.0.0.1",
+                ).split(",") if h.strip()
+            ]
+            mcp.settings.host = "0.0.0.0"
+            mcp.settings.port = int(port_env)
+            mcp.settings.transport_security = TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=allowed_hosts,
+                allowed_origins=["https://*", "http://localhost:*", "http://127.0.0.1:*"],
             )
-        elif os.environ.get("RESEARCH_MATCH_ALLOW_UNAUTHENTICATED", "").strip().lower() in ("1", "true", "yes"):
-            _logger.warning(
-                "Starting streamable-http on 0.0.0.0:%s (hosted mode) WITHOUT user authentication: "
-                "identity is self-asserted. Keep this endpoint private (for example behind "
-                "Cloud Run IAM) and never store sensitive research in it.", port_env,
-            )
+            if _oauth_provider is not None:
+                _logger.info(
+                    "Starting streamable-http on 0.0.0.0:%s (hosted mode, OAuth sign-in with Google, "
+                    "issuer %s).", port_env, _oauth_provider.config.public_url,
+                )
+            elif os.environ.get("RESEARCH_MATCH_ALLOW_UNAUTHENTICATED", "").strip().lower() in ("1", "true", "yes"):
+                _logger.warning(
+                    "Starting streamable-http on 0.0.0.0:%s (hosted mode) WITHOUT user authentication: "
+                    "identity is self-asserted. Keep this endpoint private (for example behind "
+                    "Cloud Run IAM) and never store sensitive research in it.", port_env,
+                )
+            else:
+                _logger.error(
+                    "Refusing to start the hosted server without authentication. Set "
+                    "RESEARCH_MATCH_PUBLIC_URL, RESEARCH_MATCH_GOOGLE_CLIENT_ID and "
+                    "RESEARCH_MATCH_GOOGLE_CLIENT_SECRET to enable OAuth, or set "
+                    "RESEARCH_MATCH_ALLOW_UNAUTHENTICATED=1 for a private deployment."
+                )
+                raise SystemExit(2)
+            mcp.run(transport="streamable-http")
         else:
-            _logger.error(
-                "Refusing to start the hosted server without authentication. Set "
-                "RESEARCH_MATCH_PUBLIC_URL, RESEARCH_MATCH_GOOGLE_CLIENT_ID and "
-                "RESEARCH_MATCH_GOOGLE_CLIENT_SECRET to enable OAuth, or set "
-                "RESEARCH_MATCH_ALLOW_UNAUTHENTICATED=1 for a private deployment."
-            )
-            raise SystemExit(2)
-        mcp.run(transport="streamable-http")
-    else:
-        mcp.run()
+            mcp.run()
+    finally:
+        # Stops the embedding worker; sessions do not (they share the engine).
+        _close_shared_embeddings()
 
 
 if __name__ == "__main__":

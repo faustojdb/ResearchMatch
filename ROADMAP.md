@@ -89,10 +89,14 @@ be the hosted one (`plugin/`), and matching across researchers needs a shared se
 identity taken from the access token of each request; the hosted server refuses to start
 unauthenticated and refuses to read paths or clone repositories for a caller (see
 `SECURITY.md`).
+One embedding engine, and so at most one worker process and one copy of the model, is
+shared by all sessions of a process; it used to be one per connected client.
 **Still open before it carries real load:**
-- An MCP session builds its own engines, so each session that scores starts its own
-  embedding worker (a few hundred MB). Several concurrent users can exhaust a 1 GiB
-  instance: share one engine per process.
+- The shared engine gives up on the worker for good after a failure (`_load_failed`), now
+  for every session until the instance restarts: scores fall back to Jaccard and say so in
+  `similarity_method`. Let it retry after a cool-down.
+- Each session still opens its own Firestore client; share it the same way. Memory use
+  under concurrent users has not been measured on Cloud Run.
 - Sessions live in one instance's memory. With more than one instance a request can land
   where its session is unknown; run a single instance until the server is stateless.
 - Rate-limit client registration; expire unused client records.
