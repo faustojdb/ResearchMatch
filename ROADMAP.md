@@ -61,7 +61,7 @@ peer rules. Ranking is still by complementarity; every match now reports the rul
 fired (`match_rule`). Covered by `tests/test_engines.py::TestMatchingSemaphore`. What is
 still open: tuning the floors against the first real cohort — they were set by reasoning
 about the solidity multipliers (a `speculative` commit caps near 60), not by data.
-**Engineering debt paid after 3.5.0 — matching across domains:** candidates used to be
+**Engineering debt paid in 3.5.1 — matching across domains:** candidates used to be
 the commits whose `domain` was *the same string*, so "ML" never met "machine learning",
 and neither met "deep learning" — in a corpus this thin, most people had no one to be
 compared with. Now (`src/domains.py`, `MatchingEngine._candidate_pool`):
