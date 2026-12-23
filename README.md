@@ -34,7 +34,19 @@ Research Match helps researchers, scientists, developers, and independent theori
 
 ## Installation
 
-Research Match is **local-first**: the server runs on your own machine over stdio with SQLite storage, works offline, keeps all data private on your device, and needs no account or API key. It is packaged as a **Claude plugin** (skill + slash commands + the local MCP server). A hosted instance exists for maintainers but is not publicly reachable (see Option 4).
+Research Match comes as two Claude plugins built from the same server code. Pick by where you want your data to live:
+
+| | Local plugin (repository root) | Hosted plugin ([`plugin/`](plugin/)) |
+|---|---|---|
+| Server runs | on your machine, over stdio | on the Research Match server (Google Cloud Run) |
+| Data | a private SQLite file on your device; works offline | Google Cloud Firestore |
+| Account | none; you type an email and only its hash is kept | sign in with Google (OAuth 2.1); only the email's hash is kept |
+| Who you can match with | researchers in that same local database | every researcher on the hosted server |
+| Reads a local project folder (`prepare_commit` extract) | yes | no — the server cannot see your files |
+| Install needs | `uv`, about 1 GB of dependencies | nothing |
+| Works in | Claude Code, Cowork | Claude Code, Cowork, claude.ai |
+
+The rest of this section is about the **local plugin**. The hosted plugin is Option 4.
 
 ### Requirements
 
@@ -58,7 +70,7 @@ Or inside a Claude Code session:
 
 This adds the repository as a marketplace and installs the `research-match` plugin from it. Update later with `claude plugin update research-match@research-match-marketplace`.
 
-Once the plugin is listed in [Anthropic's directory](https://claude.ai/directory), you will also be able to add it from **Customize > Plugins > Discover** on claude.ai; a plugin added there syncs to Cowork and to your Claude Code sessions.
+Anthropic's directory lists plugins that run code on your computer only from Verified organizations, so the local plugin is distributed from this repository. The plugin submitted to the [directory](https://claude.ai/directory) is the hosted one (Option 4).
 
 ### Option 2 — Run from source
 
@@ -78,15 +90,17 @@ claude mcp add research-match -- uv run --directory /path/to/ResearchMatch --fro
 
 A desktop-extension bundle can still be built with `mcpb pack` (the `.mcpbignore` file keeps development files out of it) and installed by hand in Claude Desktop under **Settings > Extensions > Advanced settings > Install Extension…**. Note that Anthropic no longer lists desktop extensions in its directory, so this is a side channel, not the main distribution path.
 
-### Option 4 — Hosted instance (maintainers only)
+### Option 4 — Hosted plugin (no install, sign in with Google)
 
-> A hosted instance runs on Google Cloud Run with a Firestore backend, but it is **not publicly reachable**: Cloud Run only accepts requests that carry a Google identity token for an account holding `roles/run.invoker` on the service, so it cannot be added as a Claude Desktop connector or with `claude mcp add`. The server itself still has **no user authentication** (identity is a self-asserted email hash), which is why it stays closed until it gets OAuth 2.0 (see [ROADMAP.md](ROADMAP.md) Stage 4 and [SUBMISSION.md](SUBMISSION.md)). Use local mode for anything private.
-
-Maintainers with access can check which version it is serving:
+The [`plugin/`](plugin/) folder is a plugin with no code: the skill, the slash commands and a connector to the hosted server at `https://research-match-77626397872.us-central1.run.app/mcp`. Try it from a checkout with `claude --plugin-dir ./plugin`, or add the server alone:
 
 ```bash
-curl -H "Authorization: Bearer $(gcloud auth print-identity-token)" https://research-match-77626397872.us-central1.run.app/health
+claude mcp add --transport http research-match https://research-match-77626397872.us-central1.run.app/mcp
 ```
+
+The first tool call opens a browser: you sign in with Google, then approve the application that is connecting (Claude) on a Research Match page. From 3.5.0 the server takes your identity from that sign-in on every request; before 3.5.0 the hosted server had no user authentication and was closed to the public. `GET /health` reports `"auth": "oauth"` and the version when the deployment you reach is the authenticated one.
+
+What differs from the local plugin: your research commits are stored on the server ([PRIVACY_POLICY.md](PRIVACY_POLICY.md)); `register` takes no email (the account is the Google account); and `prepare_commit` only validates and submits a narrative — it refuses `project_path` and `mode="extract"`, because the server must not read paths or clone repositories on a caller's word. Operators: deployment and its settings are in [SUBMISSION.md](SUBMISSION.md), the threat model in [SECURITY.md](SECURITY.md).
 
 ### If scores say `jaccard-fallback`
 
@@ -133,7 +147,7 @@ Everything the plugin does is in this repository's readable source. In summary:
   - `api.github.com` — `cold_search` repository search, `deep_search` repository metadata, and the GitHub App calls behind `connect_github` (only if a GitHub App is configured by the operator).
   - `huggingface.co` — one-time download of the `all-MiniLM-L6-v2` sentence-embedding model on first scoring, cached locally afterwards. If the download fails the server falls back to word-overlap (Jaccard) similarity.
   - PyPI (via uv) — dependency installation on first start.
-- **Network calls, hosted mode only**: Google Cloud Firestore for storage. Algolia is referenced in the code but is not configured.
+- **Hosted plugin** (`plugin/`): runs nothing and writes nothing on your computer. Claude sends tool calls to the hosted server; the server makes the OpenAlex and GitHub calls above itself, stores data in Google Cloud Firestore, and contacts `accounts.google.com` / `oauth2.googleapis.com` / `www.googleapis.com` for the sign-in. Algolia is referenced in the code but is not configured.
 - **Never**: no telemetry, no analytics, no conversation content, no raw email addresses (only SHA-256 hashes).
 
 ## Tools
@@ -232,7 +246,7 @@ All tool names are prefixed `research_match_` on the wire (e.g. `research_match_
   "status": "reported",
   "report_id": "a1b2c3d4-...",
   "severity": "medium",
-  "server_version": "3.4.5",
+  "server_version": "3.5.0",
   "reporter": "anonymous",
   "message": "Bug report received (severity: medium). Report ID: a1b2c3d4-.... Thank you for helping improve Research Match!"
 }
@@ -256,14 +270,15 @@ happens next as real usage grows.
 ## Architecture
 
 - **Backend**: Python + [FastMCP](https://github.com/jlowin/fastmcp) framework (`mcp` SDK)
-- **Database**: SQLite (local-first default) / Firebase Firestore (hosted, experimental)
+- **Database**: SQLite (local plugin) / Firebase Firestore (hosted server)
 - **Search**: keyword matching over SQLite/Firestore. Algolia full-text indexing is an
   optional, currently-unconfigured enhancement — `cold_search` works fully without it.
 - **Novelty grounding**: OpenAlex (free, no key) for literature-grounded originality scoring
 - **Embeddings**: sentence-transformers (all-MiniLM-L6-v2) in a separate worker process (`src/embedding_worker.py`); Jaccard word-overlap fallback whenever the worker is unavailable, reported in `similarity_method`. The model loads in the background when the server starts (about a minute on the first run); a scoring call that arrives while it is still loading answers `status: "warming_up"` with `retry_after_seconds` instead of timing out, keeps any repository metadata, and saves nothing. Tunables: `RESEARCH_MATCH_EMBEDDINGS_WARMUP=0` disables the background load, `RESEARCH_MATCH_EMBEDDINGS_CALL_WAIT` (seconds a call waits for the model, default 30) and `RESEARCH_MATCH_EMBEDDINGS_IDLE_SECONDS` (worker stops after this much inactivity, default 3600)
 - **GitHub Integration**: GitHub App for bilateral repo access (PyJWT + httpx)
-- **Hosting (optional)**: Google Cloud Run (streamable-http transport)
-- **Plugin layout**: `.claude-plugin/plugin.json` (manifest), `.mcp.json` (local server), `research_match_mcp.py` (launcher), `skills/research-match/SKILL.md`, `commands/*.md`
+- **Hosting**: Google Cloud Run (streamable-http transport). The server is its own OAuth 2.1 authorization server (`src/oauth_provider.py`, on the MCP SDK's auth routes): dynamic client registration, PKCE, a consent page per client, opaque tokens stored hashed in Firestore; the login itself is delegated to Google (OpenID Connect)
+- **Local plugin layout**: `.claude-plugin/plugin.json` (manifest), `.mcp.json` (local server), `research_match_mcp.py` (launcher), `skills/research-match/SKILL.md`, `commands/*.md`
+- **Hosted plugin layout**: `plugin/.claude-plugin/plugin.json`, `plugin/.mcp.json` (URL only), `plugin/skills/`, `plugin/commands/` — Markdown, JSON and one PNG, nothing executable
 
 ## Development
 
@@ -283,7 +298,7 @@ See [SUBMISSION.md](SUBMISSION.md) for the directory submission checklist, [SECU
 
 See [PRIVACY_POLICY.md](PRIVACY_POLICY.md) for the full privacy policy.
 
-**Summary**: Research Match hashes your email with SHA-256 (never stores plain text), uses pseudonymous identities, and shares research data only through bilateral consent. No advertising, no data sales, no tracking. In local mode all data stays in a SQLite file on your machine; the optional hosted instance stores data in Google Cloud Firestore (encrypted at rest and in transit). See the full policy for details on data collection, usage, retention, and your rights.
+**Summary**: Research Match hashes your email with SHA-256 (never stores plain text), uses pseudonymous identities, and shares research data only through bilateral consent. No advertising, no data sales, no tracking. With the local plugin all data stays in a SQLite file on your machine; with the hosted plugin you sign in with Google and your data is stored in Google Cloud Firestore (encrypted at rest and in transit). See the full policy for details on data collection, usage, retention, and your rights.
 
 ## Support
 

@@ -145,3 +145,91 @@ def test_lock_has_no_cuda_packages_and_a_cpu_torch_for_linux():
     assert not re.search(r'^name = "(nvidia-|triton|cuda-)', lock, re.M), "CUDA companions crept back into uv.lock"
     assert 'source = { registry = "https://download.pytorch.org/whl/cpu" }' in lock
     assert re.search(r'^name = "torch"\nversion = "[0-9.]+\+cpu"', lock, re.M)
+
+
+# =====================================================================
+# Hosted plugin: plugin/ (the folder submitted to Anthropic's directory)
+# =====================================================================
+# The directory accepts, from an organization that is not Verified, only a plugin with no
+# local MCP server, no code, no package-manager files and no allowed-tools beyond
+# Read/Grep/Glob/LS. Each check below is one of the refusals v3.4.5 received.
+
+HOSTED = "plugin"
+HOSTED_ACCEPTED_SUFFIXES = {".md", ".json", ".png"}
+HOSTED_ACCEPTED_NAMES = {"LICENSE"}
+
+
+def _hosted_files() -> list[str]:
+    found = []
+    for folder, _dirs, files in os.walk(os.path.join(ROOT, HOSTED)):
+        for name in files:
+            found.append(os.path.relpath(os.path.join(folder, name), ROOT).replace(os.sep, "/"))
+    return sorted(found)
+
+
+def _hosted_markdown() -> dict[str, str]:
+    return {path: _read(path) for path in _hosted_files() if path.endswith(".md")}
+
+
+def _body(markdown: str) -> str:
+    """A command or skill file without its front matter."""
+    return markdown.split("---\n", 2)[2]
+
+
+def test_hosted_plugin_has_the_same_version(pyproject):
+    hosted = json.loads(_read(f"{HOSTED}/.claude-plugin/plugin.json"))
+    assert hosted["version"] == pyproject["project"]["version"]
+    assert hosted["name"] == "research-match"
+
+
+def test_hosted_plugin_only_connects_to_the_remote_server():
+    servers = json.loads(_read(f"{HOSTED}/.mcp.json"))["mcpServers"]
+    assert list(servers) == ["research-match"]
+    server = servers["research-match"]
+    assert set(server) == {"type", "url"}, "no command, args or env: nothing runs on the user's computer"
+    assert server["type"] == "http"
+    assert re.fullmatch(r"https://[a-z0-9.-]+/mcp", server["url"])
+    host = server["url"].split("/")[2]
+    assert host in _read("src/research_match_server.py"), "the server must accept this Host header"
+
+
+def test_hosted_plugin_ships_only_accepted_file_types():
+    files = _hosted_files()
+    assert len(files) <= 512
+    for path in files:
+        name = os.path.basename(path)
+        assert name in HOSTED_ACCEPTED_NAMES or os.path.splitext(name)[1] in HOSTED_ACCEPTED_SUFFIXES, path
+    text_bytes = sum(os.path.getsize(os.path.join(ROOT, p)) for p in files if not p.endswith(".png"))
+    assert text_bytes <= 500 * 1024
+
+
+def test_hosted_plugin_asks_for_no_tool_permissions():
+    for path, text in _hosted_markdown().items():
+        assert not re.search(r"^allowed-?tools\s*:", text, re.M | re.I), path
+
+
+def test_hosted_plugin_has_every_command_of_the_local_plugin():
+    local = sorted(os.listdir(os.path.join(ROOT, "commands")))
+    hosted = sorted(os.listdir(os.path.join(ROOT, HOSTED, "commands")))
+    assert hosted == local and len(hosted) == 6
+
+
+def test_hosted_plugin_names_only_tools_the_server_has():
+    registered = set(re.findall(r'name="(research_match_\w+)"', _read("src/research_match_server.py")))
+    assert len(registered) == 27
+    for path, text in _hosted_markdown().items():
+        named = set(re.findall(r"\bresearch_match_\w+", text))
+        assert named <= registered, (path, sorted(named - registered))
+
+
+def test_hosted_plugin_never_sends_the_user_to_a_folder_on_the_server():
+    """The hosted server refuses project_path and extract; the instructions must say so."""
+    for path in (f"{HOSTED}/commands/rm-start.md", f"{HOSTED}/commands/rm-analyze.md",
+                 f"{HOSTED}/skills/research-match/SKILL.md"):
+        text = _read(path)
+        assert "refuses" in text and "project_path" in text, path
+    assert "`email`" in _read(f"{HOSTED}/commands/rm-start.md")
+
+
+def test_team_command_is_the_same_text_in_both_plugins():
+    assert _body(_read(f"{HOSTED}/commands/rm-team.md")) == _body(_read("commands/rm-team.md"))

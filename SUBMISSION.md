@@ -1,139 +1,190 @@
 # Submitting Research Match to Anthropic's directory
 
-**Status (2026-10-25):** the submission path used in February 2026 — the Google Form for
-MCPB desktop extensions — has been retired. Anthropic's directory **no longer accepts local
-MCP servers packaged as MCPB**; local servers are distributed inside a **plugin bundle**
-submitted from the developer portal. That is why the original submission never progressed:
-there was no longer a queue to progress in. This document is the current, correct path.
+**Status (2026-12-23):** the plugin submitted on 2026-10-25 (the repository root: skill,
+commands and a **local** MCP server) was refused by directory policy on 2026-12-09, at
+v3.4.5. The directory now accepts a plugin with a local server, code or package-manager
+files only from **Verified** organizations. The route from here is the **hosted plugin**
+in [`plugin/`](plugin/): no code, a connector to the hosted server, sign-in with Google.
+
+History, so nobody repeats it: the February 2026 submission used the Google Form for MCPB
+desktop extensions, a path that was retired; the October 2026 submission used the plugin
+portal with the local plugin and passed the security scan but not the policy check.
 
 Sources: [Submit a plugin](https://claude.com/docs/plugins/submit),
 [Plugin pre-submission checklist](https://claude.com/docs/plugins/pre-submission-checklist),
 [Publish to the directory](https://claude.com/docs/directory/publish),
-[Build a desktop extension with MCPB](https://claude.com/docs/connectors/building/mcpb)
-("Desktop extension listings in the directory are deprecated, and the directory no longer
-accepts MCPB submissions"), [Software Directory Policy](https://support.claude.com/en/articles/13145358-anthropic-software-directory-policy).
+[Software Directory Policy](https://support.claude.com/en/articles/13145358-anthropic-software-directory-policy).
 
 ---
 
-## 1. What you submit, and where
+## 1. Why v3.4.5 was refused, and what `plugin/` does about each reason
 
-| | Plugin bundle (this repo) | MCP connector (remote server) |
+These are the nine blocking findings shown on the submission's Review tab on 2026-12-09.
+
+| Finding | Cause in the root plugin | In `plugin/` |
 |---|---|---|
-| Submit as | **Plugin bundle** at [claude.ai/directory/manage](https://claude.ai/directory/manage) | **MCP connector** at the same portal |
-| Source | This GitHub repository (public before publishing) | An `https://` URL |
-| Research Match | **Yes — submit this.** Skill + 6 commands + local MCP server | **Not yet.** The Cloud Run instance has no OAuth; authenticated remote servers "must use secure OAuth 2.0". Submit it only after ROADMAP Stage 4 |
+| Local MCP servers accepted only from Verified organizations | `.mcp.json` starts `uv run … research_match_mcp.py` | `.mcp.json` holds a URL and nothing else |
+| Runs a pinned npx or uvx package | the same `uv run` launcher | no launcher |
+| Runs an npx or uvx package (from the first submission) | the original `uv run research-match` | no launcher — but see §4, this one may need a fresh submission |
+| May change which code a package manager installs (`tool.uv.index`) | the PyTorch CPU index in `pyproject.toml` | no `pyproject.toml` in the folder |
+| Install may use a custom registry (`uv.lock`, torch `+cpu`) | the lockfile | no lockfile in the folder |
+| Files the validator couldn't inspect | `src/research_match_server.py` is over 256 KiB | no source files in the folder |
+| Files outside the allowed list | `Dockerfile`, `.py`, dotfiles, package files | only Markdown, JSON, one PNG and `LICENSE` |
+| `allowed-tools` beyond Read/Grep/Glob/LS | commands and skill pre-approve the MCP tools | no `allowed-tools` lines; normal permission prompts apply |
+| May use a credential from the user's machine | the server reads `GITHUB_APP_PRIVATE_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, … | nothing in the folder reads the environment |
 
-Requirements to submit: a paid claude.ai plan (Pro/Max/Team/Enterprise); the GitHub account
-that can push to `faustojdb/ResearchMatch` connected on claude.ai (the portal checks push
-access); the repository public before the listing goes live (it is public now).
+`tests/test_packaging.py` keeps `plugin/` that way (file types, size, no `allowed-tools`,
+URL-only connector, same version as the server, only tool names the server has).
 
-## 2. Repository checks — what the portal's "Validate" will see
+The local plugin stays in the repository root and is installed from this repository's own
+marketplace (§6). It is not submitted to the directory.
 
-Status of this repository against the automated checks (as of v3.4.0):
+## 2. Deploy the authenticated server first
 
-| Check | Result for this repo |
-|---|---|
-| `.claude-plugin/plugin.json` at the plugin root | OK |
-| `name` lowercase/hyphens, not reserved, not taken | OK (`research-match`) — the portal checks collisions live |
-| `description`, `author`, `version` set | OK (3.4.0) — raise `version` on every release |
-| README ≥ 40 words, LICENSE present | OK |
-| Directory listing fields (`displayName`, `icon`, `documentationUrl`, `supportUrl`, `privacyPolicyUrl`) | OK |
-| Every tool has `title` + `readOnlyHint`/`destructiveHint` | OK (cold_search was missing them until 3.4.0) |
-| `.mcp.json` valid, local server declared with `command`/`args` | OK |
-| `uv run` **must** use `--locked` or `--frozen` (otherwise **Blocks**) | OK — `--frozen`, `uv.lock` committed |
-| Server command names a readable file in the plugin | OK — `python ${CLAUDE_PLUGIN_ROOT}/research_match_mcp.py` (since 3.4.1) |
-| No package-manager config that sets an index/registry (`uv.toml`, `.npmrc`) | OK |
-| No real credentials anywhere | OK — `.env`, `*.pem`, `*credentials*.json` are gitignored and never committed |
-| No `.DS_Store` / `Thumbs.db` | OK |
-| Repository < 50 MiB archived, < 10,000 files | OK (about 60 tracked files, < 3 MiB) |
-| Files ≤ 256 KiB (non-image) | **Hold for reviewer**: `uv.lock` (~450 KiB) and `src/research_match_server.py` (~310 KiB) exceed it |
-| Package launcher (`uv run`) even when frozen | **Hold for reviewer** ("Runs a pinned … package" — dependencies resolve at install time) |
+The directory checks the URL in `plugin/.mcp.json`, and an authenticated remote server
+must use OAuth. **Do these in order; do not open the service to the public (step 5)
+before step 4 succeeds.**
 
-**Expect a reviewer hold, not a rejection.** A Python/uv server cannot avoid the launcher
-hold (`LAUNCHER_PACKAGE_REVIEW`), and the first validation (2026-10-25, v3.4.0) also held
-`src/research_match_server.py` and `uv.lock` for size, the credential env vars the server
-reads (`GITHUB_APP_PRIVATE_KEY`, `GOOGLE_APPLICATION_CREDENTIALS` — vendor hosts, a
-reviewer confirms) and, until they were removed, a shell script and planning notes that
-mentioned the listing icon by its path; a hold means an Anthropic reviewer reads the version before it goes live. Make the
-reviewer's job easy: the README section *"What this plugin runs, sends and fetches"*
-declares every process, file write and network destination (OpenAlex, GitHub API,
-Hugging Face model download, PyPI, optional Firestore), including the embedding worker
-process the server starts with the same interpreter (`src/embedding_worker.py`). An undisclosed destination is what
-fails the **security scan**, and a first submission that fails the scan is rejected.
+Service: `research-match`, project `research-match-41e91`, region `us-central1`,
+URL `https://research-match-77626397872.us-central1.run.app`.
 
-Optional, to remove the size holds later (ROADMAP Stage 5): split
-`src/research_match_server.py` into modules under 256 KiB, and trim `uv.lock` by making the
-heavy embedding stack an optional extra.
+1. **Google OAuth client** (Google Cloud console → *Google Auth Platform*, same project):
+   - Audience: External. Scopes: only `openid` and `email`. Publish the app (while it is in
+     *Testing*, only listed test users can sign in).
+   - Create a client of type **Web application** with this authorized redirect URI, exactly:
+     `https://research-match-77626397872.us-central1.run.app/oauth/google/callback`
+   - Keep the client ID. Put the client secret straight into Secret Manager — never into a
+     file in this repository, a chat or a commit:
 
-## 3. Before you open the portal
+     ```bash
+     gcloud secrets create research-match-google-client-secret --replication-policy=automatic --data-file=-
+     # paste the secret, press Enter, then Ctrl-D
+     ```
+
+     Grant the service's runtime service account `roles/secretmanager.secretAccessor` on it.
+
+2. **Build** the image from the release commit (the Dockerfile needs no change):
+
+   ```bash
+   gcloud builds submit --tag us-central1-docker.pkg.dev/research-match-41e91/research-match/server:v3.5.0 .
+   ```
+
+3. **Deploy** with the three OAuth settings, keeping the existing ones, on a single
+   instance (sessions are held in one instance's memory, see ROADMAP Stage 4):
+
+   ```bash
+   gcloud run deploy research-match --region us-central1 \
+     --image us-central1-docker.pkg.dev/research-match-41e91/research-match/server:v3.5.0 \
+     --update-env-vars RESEARCH_MATCH_PUBLIC_URL=https://research-match-77626397872.us-central1.run.app,RESEARCH_MATCH_GOOGLE_CLIENT_ID=<client id> \
+     --update-secrets RESEARCH_MATCH_GOOGLE_CLIENT_SECRET=research-match-google-client-secret:latest \
+     --max-instances 1 --quiet
+   ```
+
+   If any of the three is missing the server exits at start-up (a partial OAuth
+   configuration is an error, and so is a hosted start with none), the revision never
+   becomes ready and the previous revision keeps serving.
+
+4. **Check it while it is still private** (identity token of an account with
+   `roles/run.invoker`):
+
+   ```bash
+   curl -s -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
+     https://research-match-77626397872.us-central1.run.app/health
+   ```
+
+   Expect `"version": "3.5.0"` and `"auth": "oauth"`. Anything else: stop here.
+
+5. **Open the service** — Cloud Run stops asking for a Google identity token, and the
+   server's own OAuth becomes the only gate:
+
+   ```bash
+   gcloud run services add-iam-policy-binding research-match --region us-central1 \
+     --member=allUsers --role=roles/run.invoker
+   ```
+
+   Then, without credentials: `/health` answers 200; `POST /mcp` answers **401** with a
+   `WWW-Authenticate` header; `/.well-known/oauth-authorization-server` and
+   `/.well-known/oauth-protected-resource/mcp` answer 200. To close it again, run the same
+   command with `remove-iam-policy-binding`.
+
+6. **Let Firestore delete expired sign-in records** (the server already ignores them; this
+   only keeps the collections small). Once per collection:
+
+   ```bash
+   for kind in flow login consent code access refresh; do
+     gcloud firestore fields ttls update expire_time --collection-group=oauth_$kind --enable-ttl
+   done
+   ```
+
+7. **Try the real thing**: `claude --plugin-dir ./plugin`, run `/research-match:rm-search`,
+   complete the Google sign-in and the consent page, then run every slash command once and
+   call every tool at least once (the portal asks you to confirm you have).
+
+## 3. Repository checks before the portal
 
 ```bash
-# from the parent folder of the checkout
-claude plugin validate ./ResearchMatch --strict
-# try it exactly as users will
-claude --plugin-dir ./ResearchMatch
+RESEARCH_MATCH_DISABLE_OPENALEX=1 uv run pytest -q     # includes the plugin/ packaging checks
+claude plugin validate ./plugin --strict
 ```
 
-Then, from inside that session, run each slash command once and call every tool at least
-once (the portal asks you to confirm you have). Commit, tag `v3.4.0`, push `main`.
+## 4. Portal steps
 
-Also check the old Console form queue once: open
-[platform.claude.com/plugins/submissions](https://platform.claude.com/plugins/submissions).
-If anything for this repository is listed there with a **Withdraw** button, withdraw it;
-if it is listed without one, email `directory@anthropic.com` asking to move it to the
-developer portal. Otherwise the portal can refuse **Submit for review** with
-"Already submitted by another organization". (The February 2026 submission went through
-the MCPB Google Form, not the Console form, so most likely nothing is listed.)
+Portal: [claude.ai/directory/manage](https://claude.ai/directory/manage) → Envíos /
+Submissions → Research Match.
 
-## 4. Portal steps (Plugin bundle)
+The existing submission points at the repository root. One of its findings ("Runs an npx
+or uvx package") belongs to the *first submitted version*, and the Review tab says a new
+commit may not clear it: *"If the plugin has never been live and a new commit is refused
+too, withdraw the submission under Settings and submit again."* The plugin has never been
+live, so the clean route is:
 
-1. **Submit new → Plugin bundle.**
-2. **Source**: repository `faustojdb/ResearchMatch`; plugin path empty (plugin is at the
-   root); branch `main` (or tag `v3.4.0` to pin). Click **Validate**, fix anything marked
-   **Blocking**, re-validate.
-3. **Listing details**: read from `plugin.json` and the README — nothing to type.
-4. **Data handling** — honest answers:
-   - Reads/stores personal data? **Yes**: a SHA-256 hash of the email the user types, a
-     pseudonym, and the research descriptions the user chooses to submit. Stored locally
-     in SQLite on the user's machine (plugin data directory).
-   - Sends data to services other than declared connectors? **Yes**: OpenAlex (search terms
-     only), GitHub API (public repo search/metadata), Hugging Face (model download, no user
-     data), PyPI (dependencies). All listed in the README.
-   - Retention: as long as the local database exists; the user can delete the file.
+1. **Validate without committing to anything**: *Submit new → Plugin bundle*, repository
+   `faustojdb/ResearchMatch`, **plugin path `plugin`**, branch `main`, then **Validate**.
+   Nothing is submitted until you choose to. Fix anything marked Blocking and re-validate.
+2. If validation is clean: **withdraw** the old submission (its Settings tab), then submit
+   the new one. Withdrawing closes any open appeal and cannot be undone, so do it only
+   after step 1 is clean.
+3. **Listing details** are read from `plugin/.claude-plugin/plugin.json` and
+   `plugin/README.md`.
+4. **Data handling** — honest answers for the hosted plugin:
+   - Reads/stores personal data? **Yes**: a SHA-256 hash of the email of the Google account
+     the user signs in with, a pseudonym, and the research descriptions the user chooses to
+     submit. Stored on our server, in Google Cloud Firestore (us-central1).
+   - Sends data to services other than the declared connector? **The plugin itself: no** —
+     it only talks to the Research Match server. The server calls OpenAlex (search terms
+     only) and the GitHub API (public repository search/metadata), and Google for sign-in.
+   - Retention: as long as the account exists; deletion on request (PRIVACY_POLICY.md).
    - Intended for under-18s? **No.**
-5. **Compliance**: contact email `faustojdb@gmail.com`; tick the four acknowledgements.
-6. **Review and submit**: keep **GitHub push webhook** (needs admin on the repo), submit.
+5. **Compliance**: contact email, the acknowledgements.
+6. **Test account for reviewers**: none to hand out — a reviewer signs in with any Google
+   account and gets an empty Research Match account. Say so in the notes field.
 
-## 5. Listing copy (ready to paste if the portal asks for it)
+## 5. Listing copy
 
-**One-liner (≤ 200 chars)** — same as `plugin.json` description:
+**One-liner** — the `description` in `plugin/.claude-plugin/plugin.json`:
 
-> Find complementary research collaborators while protecting unpublished work: literature-grounded originality scoring (OpenAlex), bilateral matching, consent-based reveals, git-verifiable contracts.
+> Find complementary research collaborators while protecting unpublished work: literature-grounded originality scoring (OpenAlex), bilateral matching, consent-based reveals, git-verifiable contracts. Hosted service, sign in with Google.
 
-**Three working example prompts** (the policy asks for at least three):
+**Three working example prompts:**
 
-1. *"Search Research Match for anyone working on quantum error correction."* → `cold_search`, no account.
+1. *"Search Research Match for anyone working on quantum error correction."* → `cold_search`.
 2. *"Register me on Research Match and help me submit my work on federated learning for healthcare."* → `register` → `analyze_work` → `submit_commit`.
 3. *"Analyze https://github.com/owner/repo with Research Match and estimate its originality."* → `deep_search` with `include_scoring=true`.
 
-**Test account for reviewers**: none needed — the server is local and `register` creates a
-pseudonymous identity from any email the reviewer types. Suggest `reviewer@example.com`.
+## 6. After submission, and the local plugin
 
-## 6. After submission
+- Raise the version on every release in all the places `tests/test_packaging.py` lists
+  (`pyproject.toml`, `uv.lock`, `manifest.json`, both `plugin.json` files,
+  `marketplace.json`, `SERVER_VERSION`, the README example) and redeploy the server:
+  the listed plugin is only as current as the server behind its URL.
+- The hosted plugin works wherever Claude can reach a remote connector: Claude Code,
+  Cowork and claude.ai.
+- The local plugin keeps working from this repository's own marketplace
+  (`.claude-plugin/marketplace.json`), with no review involved:
 
-- Each new commit on the tracked branch is scanned; publish when it passes. Raise
-  `version` in `.claude-plugin/plugin.json` (and `pyproject.toml`, `manifest.json`,
-  `SERVER_VERSION`) on every release.
-- A listed plugin reaches claude.ai, Cowork and Claude Code. The **local MCP server runs
-  only in Claude Code and Cowork** (claude.ai web chat loads the skill but does not start
-  local servers). Say so in the listing if asked.
-- The hosted Cloud Run connector stays out of the directory until it has OAuth 2.0.
+  ```bash
+  claude plugin install research-match --marketplace faustojdb/ResearchMatch
+  ```
 
-## 7. Distribution that works today, without waiting for review
-
-The repository is already a marketplace (`.claude-plugin/marketplace.json`), so anyone can
-install right now:
-
-```bash
-claude plugin install research-match --marketplace faustojdb/ResearchMatch
-```
+  Both plugins are named `research-match`. Installing both at once gives two servers with
+  the same tool names; install one or the other.

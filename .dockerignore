@@ -8,6 +8,7 @@ __pycache__/
 .claude/
 research_refs/
 tests/
+plugin/
 *.dxt
 *.zip
 *.pyc
