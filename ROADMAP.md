@@ -82,12 +82,22 @@ actual end-to-end test. Treat any friction found here as high-priority — it's 
 promise of the "protect IP while collaborating" pitch.
 
 ### Stage 4 — Remote backend hardening
-**Trigger:** someone wants to use the shared Cloud Run server for non-trivial or
-sensitive work, rather than local-first SQLite.
-**Required before recommending that:** real authentication (OAuth / verified token) on
-the remote endpoint. It is currently explicitly labelled experimental / no
-authentication (see `SECURITY.md`) — identity there is a self-asserted email hash, and
-must not hold sensitive unpublished research until this lands.
+**Trigger (reached, December 2026):** Anthropic's directory stopped accepting plugins that
+run a local server from organizations that are not Verified, so the listed plugin has to
+be the hosted one (`plugin/`), and matching across researchers needs a shared server anyway.
+**Done in 3.5.0:** OAuth 2.1 on the remote endpoint with sign-in delegated to Google;
+identity taken from the access token of each request; the hosted server refuses to start
+unauthenticated and refuses to read paths or clone repositories for a caller (see
+`SECURITY.md`).
+**Still open before it carries real load:**
+- An MCP session builds its own engines, so each session that scores starts its own
+  embedding worker (a few hundred MB). Several concurrent users can exhaust a 1 GiB
+  instance: share one engine per process.
+- Sessions live in one instance's memory. With more than one instance a request can land
+  where its session is unknown; run a single instance until the server is stateless.
+- Rate-limit client registration; expire unused client records.
+- Account deletion as a tool, instead of by email request.
+- An independent review of `src/oauth_provider.py`.
 
 ### Stage 5 — Engineering debt, paid down as it starts hurting
 No magic trigger number — these become worth doing when they cause visible pain

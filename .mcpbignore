@@ -51,6 +51,7 @@ uv.lock
 .dockerignore
 commands/
 skills/
+plugin/
 requirements.txt
 
 # IDE

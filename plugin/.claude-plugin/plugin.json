@@ -1,0 +1,29 @@
+{
+  "name": "research-match",
+  "displayName": "Research Match",
+  "version": "3.5.0",
+  "description": "Find complementary research collaborators while protecting unpublished work: literature-grounded originality scoring (OpenAlex), bilateral matching, consent-based reveals, git-verifiable contracts. Hosted service, sign in with Google.",
+  "author": {
+    "name": "Fausto Jose Di Bacco",
+    "email": "faustojdb@gmail.com",
+    "url": "https://github.com/faustojdb"
+  },
+  "homepage": "https://github.com/faustojdb/ResearchMatch",
+  "repository": "https://github.com/faustojdb/ResearchMatch",
+  "license": "BUSL-1.1",
+  "keywords": [
+    "research",
+    "collaboration",
+    "matching",
+    "originality",
+    "openalex",
+    "mcp",
+    "contracts",
+    "licensing",
+    "academic"
+  ],
+  "icon": "./assets/icon.png",
+  "documentationUrl": "https://github.com/faustojdb/ResearchMatch#readme",
+  "supportUrl": "https://github.com/faustojdb/ResearchMatch/issues",
+  "privacyPolicyUrl": "https://github.com/faustojdb/ResearchMatch/blob/main/PRIVACY_POLICY.md"
+}

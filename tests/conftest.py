@@ -39,6 +39,7 @@ from src.firestore_datastore import FirestoreDataStore  # noqa: E402
 _EMULATOR_DEPENDENT_MODULES = (
     "test_firestore_datastore.py",
     "test_flows_integration.py",
+    "test_oauth_firestore_store.py",
 )
 
 

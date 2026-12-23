@@ -221,7 +221,7 @@ def _migrate_legacy_db(new_path: str) -> None:
         _logger.info("Migrated legacy database %s -> %s", _LEGACY_DB_PATH, new_path)
     except Exception as exc:  # never block startup on a failed migration
         _logger.warning("Legacy database migration skipped: %s", exc)
-SERVER_VERSION = "3.4.5"
+SERVER_VERSION = "3.5.0"
 
 # Scoring weights for Theoretical Originality (OT)
 OT_WEIGHTS = {
@@ -1996,7 +1996,11 @@ class RegisterInput(BaseModel):
     """Input for registering a new user."""
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    email: str = Field(..., description="Email address (will be hashed, never stored in plain text)", min_length=5)
+    email: Optional[str] = Field(
+        None, min_length=5,
+        description=("Email address (will be hashed, never stored in plain text). Required on a "
+                     "local install. Omit it on the hosted server: the account is the Google "
+                     "account the user signed in with."))
     pseudonym: Optional[str] = Field(None, description="Preferred pseudonym (auto-generated if not provided)", max_length=50)
 
 
@@ -2400,7 +2404,36 @@ async def app_lifespan(app):
         await datastore.close()
 
 
-mcp = FastMCP("research_match_mcp", lifespan=app_lifespan)
+def _build_oauth_provider():
+    """Authorization server of the hosted deployment, or None when OAuth is not configured.
+
+    Configured by RESEARCH_MATCH_PUBLIC_URL, RESEARCH_MATCH_GOOGLE_CLIENT_ID and
+    RESEARCH_MATCH_GOOGLE_CLIENT_SECRET (all three, or none). The local stdio server
+    never sets them and never imports the OAuth module.
+    """
+    names = ("RESEARCH_MATCH_PUBLIC_URL", "RESEARCH_MATCH_GOOGLE_CLIENT_ID",
+             "RESEARCH_MATCH_GOOGLE_CLIENT_SECRET")
+    if not any(os.environ.get(name, "").strip() for name in names):
+        return None
+    from .oauth_provider import (FirestoreOAuthStore, GoogleOAuthProvider, MemoryOAuthStore,
+                                 OAuthConfig)
+    config = OAuthConfig.from_env()
+    backend_env = os.environ.get("RESEARCH_MATCH_BACKEND", "").lower()
+    use_firestore = backend_env == "firestore" or bool(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"))
+    # Memory storage is for a single development process; Cloud Run instances share Firestore.
+    store = FirestoreOAuthStore() if use_firestore else MemoryOAuthStore()
+    return GoogleOAuthProvider(config, store)
+
+
+_oauth_provider = _build_oauth_provider()
+
+if _oauth_provider is not None:
+    mcp = FastMCP("research_match_mcp", lifespan=app_lifespan,
+                  auth=_oauth_provider.config.auth_settings(),
+                  auth_server_provider=_oauth_provider)
+    _oauth_provider.register_routes(mcp)
+else:
+    mcp = FastMCP("research_match_mcp", lifespan=app_lifespan)
 
 
 # =============================================================================
@@ -2476,7 +2509,9 @@ def _health_stats() -> Dict[str, Any]:
 async def health_endpoint(request):
     """Health check endpoint for monitoring."""
     from starlette.responses import JSONResponse
-    return JSONResponse(_health_stats())
+    stats = _health_stats()
+    stats["auth"] = "oauth" if _oauth_provider is not None else "none"
+    return JSONResponse(stats)
 
 
 # =============================================================================
@@ -2523,7 +2558,21 @@ def _set_session_user(ctx, email_hash: str):
     if session_id and email_hash:
         _session_user_map[session_id] = email_hash
 
+def _is_hosted() -> bool:
+    """True on the shared server (OAuth configured, or Cloud Run's PORT set).
+
+    There the machine belongs to the operator, not to the caller: tools must not read
+    paths the caller names, nor clone repositories onto it.
+    """
+    return _oauth_provider is not None or bool(os.environ.get("PORT"))
+
+
 def _get_user_email_hash(ctx) -> str:
+    # 0. OAuth (hosted server): the identity is the one in this request's access token,
+    #    and nothing else. No session binding, no environment variable.
+    if _oauth_provider is not None:
+        from .oauth_provider import identity_from_context
+        return identity_from_context(ctx) or ""
     # 1. Try per-session lookup (Cloud Run multi-user)
     session_id = _get_session_id(ctx)
     if session_id and session_id in _session_user_map:
@@ -2536,7 +2585,13 @@ async def _get_or_create_user(db: Optional[sqlite3.Connection], email: str,
                                datastore: Optional[DataStore] = None) -> str:
     """Get existing user or create new one by email hash."""
     email_hash = hashlib.sha256(email.lower().strip().encode()).hexdigest()
+    return await _get_or_create_user_by_hash(db, email_hash, pseudonym, datastore=datastore)
 
+
+async def _get_or_create_user_by_hash(db: Optional[sqlite3.Connection], email_hash: str,
+                                       pseudonym: Optional[str] = None,
+                                       datastore: Optional[DataStore] = None) -> str:
+    """Get existing user or create new one for an already-hashed email."""
     if datastore:
         rec = await datastore.find_user_by_email_hash(email_hash)
         if rec:
@@ -3686,10 +3741,11 @@ async def _compute_license(db: Optional[sqlite3.Connection], team_id: str,
     description=(
         "STEP 1 OF THE RESEARCH MATCH FLOW — Call this tool FIRST before any other research_match tool. "
         "Registers the user with a pseudonymous identity. "
-        "REQUIRED FIELDS: email (str, user's email — will be SHA-256 hashed, NEVER stored in plain text). "
+        "FIELDS: email (str, user's email — will be SHA-256 hashed, NEVER stored in plain text; required on a "
+        "local install, omitted on the hosted server where the user has signed in with Google). "
         "OPTIONAL FIELDS: pseudonym (str, display name — auto-generated if omitted). "
         "WARNING: Do NOT send 'name' — the field is called 'pseudonym'. Do NOT send 'domain' or any other extra field. "
-        "IMPORTANT: You MUST explicitly ask the user for their email before calling this tool. "
+        "IMPORTANT: On a local install you MUST explicitly ask the user for their email before calling this tool. "
         "Do NOT use emails from session context, account info, or any other source without the user typing it. "
         "Ask: 'What email would you like to register with? It will be SHA-256 hashed and never stored in plain text.' "
         "If the user is already registered (same email), returns existing profile (idempotent). "
@@ -3718,11 +3774,28 @@ async def research_match_register(params: RegisterInput, ctx: Context = None) ->
     """
     db = _get_db(ctx)
     datastore = _get_datastore(ctx)
-    user_id = await _get_or_create_user(db, params.email, params.pseudonym, datastore=datastore)
 
-    # Store user identity in session for multi-user mode (Cloud Run)
-    email_hash = hashlib.sha256(params.email.lower().strip().encode()).hexdigest()
-    _set_session_user(ctx, email_hash)
+    if _oauth_provider is not None:
+        # Hosted server: the account is the signed-in Google account. An email typed into
+        # the tool can confirm it but can never select someone else's account.
+        email_hash = _get_user_email_hash(ctx)
+        if not email_hash:
+            return json.dumps({"error": "Not signed in. Reconnect the Research Match connector and sign in with Google."})
+        if params.email and hashlib.sha256(params.email.lower().strip().encode()).hexdigest() != email_hash:
+            return json.dumps({
+                "error": "That email is not the Google account you signed in with. "
+                         "Call research_match_register without an email to register the signed-in account, "
+                         "or reconnect the connector with the other Google account."
+            })
+        user_id = await _get_or_create_user_by_hash(db, email_hash, params.pseudonym, datastore=datastore)
+    else:
+        if not params.email:
+            return json.dumps({"error": "email is required. Ask the user which email to register with."})
+        user_id = await _get_or_create_user(db, params.email, params.pseudonym, datastore=datastore)
+
+        # Store user identity in session for multi-user mode (Cloud Run)
+        email_hash = hashlib.sha256(params.email.lower().strip().encode()).hexdigest()
+        _set_session_user(ctx, email_hash)
 
     if datastore:
         user = await datastore.get_user_by_id(user_id)
@@ -6548,6 +6621,17 @@ async def research_match_prepare_commit(params: PrepareCommitInput, ctx: Context
     """
     tmp_dir = None
 
+    if _is_hosted() and (params.project_path or params.mode == "extract"):
+        # A path would be read from the server's own disk, and a clone would land on it.
+        return json.dumps({
+            "error": "On the hosted server, prepare_commit cannot read a folder or clone a repository.",
+            "tip": ("For a public GitHub repository, call research_match_deep_search to collect its facts. "
+                    "For local work, read the project files yourself. Then fill the narrative and call "
+                    "research_match_prepare_commit with mode='validate' and mode='submit' (narrative_json only), "
+                    "or use research_match_analyze_work and research_match_submit_commit. "
+                    "Machine extraction from a folder is available on a local install."),
+        })
+
     try:
         # ==================================================================
         # MODE: EXTRACT
@@ -7690,12 +7774,25 @@ def main():
             allowed_hosts=allowed_hosts,
             allowed_origins=["https://*", "http://localhost:*", "http://127.0.0.1:*"],
         )
-        _logger.warning(
-            "Starting streamable-http on 0.0.0.0:%s (remote mode). NOTE: this endpoint has "
-            "NO user authentication yet — identity is self-asserted. Do NOT use the shared "
-            "multi-user backend for sensitive data until OAuth is added. Local-first (stdio + "
-            "SQLite) is the recommended, private mode.", port_env,
-        )
+        if _oauth_provider is not None:
+            _logger.info(
+                "Starting streamable-http on 0.0.0.0:%s (hosted mode, OAuth sign-in with Google, "
+                "issuer %s).", port_env, _oauth_provider.config.public_url,
+            )
+        elif os.environ.get("RESEARCH_MATCH_ALLOW_UNAUTHENTICATED", "").strip().lower() in ("1", "true", "yes"):
+            _logger.warning(
+                "Starting streamable-http on 0.0.0.0:%s (hosted mode) WITHOUT user authentication: "
+                "identity is self-asserted. Keep this endpoint private (for example behind "
+                "Cloud Run IAM) and never store sensitive research in it.", port_env,
+            )
+        else:
+            _logger.error(
+                "Refusing to start the hosted server without authentication. Set "
+                "RESEARCH_MATCH_PUBLIC_URL, RESEARCH_MATCH_GOOGLE_CLIENT_ID and "
+                "RESEARCH_MATCH_GOOGLE_CLIENT_SECRET to enable OAuth, or set "
+                "RESEARCH_MATCH_ALLOW_UNAUTHENTICATED=1 for a private deployment."
+            )
+            raise SystemExit(2)
         mcp.run(transport="streamable-http")
     else:
         mcp.run()

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "research-match": {
+      "type": "http",
+      "url": "https://research-match-77626397872.us-central1.run.app/mcp"
+    }
+  }
+}
