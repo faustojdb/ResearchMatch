@@ -5036,8 +5036,10 @@ def _cold_search_github(query: str, limit: int) -> List[Dict]:
     """Search GitHub public repositories as a fallback/complement.
     Returns basic info only: name, description, URL, language."""
     try:
-        encoded_query = urllib.parse.quote(query)
-        url = f"https://api.github.com/search/repositories?q={encoded_query}&sort=updated&per_page={limit}"
+        # No `sort`: GitHub then orders by best match. Sorting by "updated" returned whatever
+        # repository mentioning the words was touched last, mostly empty or brand-new ones.
+        params = urllib.parse.urlencode({"q": query, "per_page": limit})
+        url = f"https://api.github.com/search/repositories?{params}"
         req = urllib.request.Request(url, headers={
             "Accept": "application/vnd.github.v3+json",
             "User-Agent": "ResearchMatch-MCP/2.1",
