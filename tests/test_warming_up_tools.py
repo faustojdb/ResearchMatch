@@ -134,11 +134,18 @@ class _EvaluatorStub:
         raise self.error
 
 
+class _ScoringEvaluator:
+    async def evaluate_commit(self, commit_data, user_id):
+        return {"ot_score": 41.0, "ofc_score": 50.0, "novelty_grounding": "openalex",
+                "reference_works": 7, "similarity_method": "sentence-transformers",
+                "scoring_version": "3.0-openalex"}
+
+
 class TestDeepSearchWhileWarming:
-    def _run(self, monkeypatch, evaluator):
+    def _run(self, monkeypatch, evaluator, include_scoring=True):
         monkeypatch.setattr(urllib.request, "urlopen", _fake_github)
         monkeypatch.setattr(server, "_get_evaluator", lambda ctx: evaluator)
-        params = DeepSearchInput(repo_url="https://github.com/o/r", include_scoring=True)
+        params = DeepSearchInput(repo_url="https://github.com/o/r", include_scoring=include_scoring)
         return json.loads(asyncio.run(server.research_match_deep_search(params, ctx=None)))
 
     def test_metadata_is_kept_and_scoring_reports_warming_up(self, monkeypatch):
@@ -156,3 +163,39 @@ class TestDeepSearchWhileWarming:
         assert result["layers_executed"]["scoring"] is False
         assert "scoring unavailable" in result["originality"]["error"]
         assert result["analysis"]["repo"]["name"] == "o/r"
+
+
+# =====================================================================
+# The note of deep_search describes the answer it comes with
+# =====================================================================
+
+class TestDeepSearchNote:
+    HINT = "Set include_scoring=true"
+    _run = TestDeepSearchWhileWarming._run
+
+    def test_without_scoring_it_says_how_to_ask_for_it(self, monkeypatch):
+        class Forbidden:
+            async def evaluate_commit(self, commit_data, user_id):
+                raise AssertionError("scoring was not requested")
+
+        result = self._run(monkeypatch, Forbidden(), include_scoring=False)
+        assert self.HINT in result["note"]
+        assert "originality" not in result
+
+    def test_with_scoring_done_it_points_at_the_estimate_instead(self, monkeypatch):
+        result = self._run(monkeypatch, _ScoringEvaluator())
+        assert result["layers_executed"]["scoring"] is True
+        assert result["originality"]["ot_score"] == 41.0
+        assert self.HINT not in result["note"]
+        assert "'originality'" in result["note"]
+
+    def test_while_warming_up_it_says_to_call_again(self, monkeypatch):
+        result = self._run(monkeypatch, _EvaluatorStub(EmbeddingsWarmingUp(20)))
+        assert self.HINT not in result["note"]
+        assert "not ready yet" in result["note"]
+        assert "call again" in result["note"]
+
+    def test_when_scoring_failed_it_says_so(self, monkeypatch):
+        result = self._run(monkeypatch, _EvaluatorStub(RuntimeError("scoring is down")))
+        assert self.HINT not in result["note"]
+        assert "could not be computed" in result["note"]

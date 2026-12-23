@@ -5118,6 +5118,20 @@ async def research_match_cold_search(params: ColdSearchInput, ctx: Context = Non
     }, indent=2)
 
 
+def _deep_search_note(scoring_requested: bool, originality: Optional[Dict[str, Any]]) -> str:
+    """One line saying what this deep_search answer holds, so it never suggests asking for
+    something the caller already asked for."""
+    base = "API-based analysis (no clone)."
+    if not scoring_requested:
+        return f"{base} Set include_scoring=true for a literature-grounded originality estimate."
+    if originality and "ot_score" in originality:
+        return f"{base} The literature-grounded originality estimate is under 'originality'."
+    if originality and originality.get("status") == "warming_up":
+        return (f"{base} The originality estimate is not ready yet: see 'originality' and call "
+                "again with include_scoring=true.")
+    return f"{base} The originality estimate could not be computed: see 'originality'."
+
+
 @mcp.tool(
     name="research_match_deep_search",
     description=(
@@ -5326,7 +5340,7 @@ async def research_match_deep_search(params: DeepSearchInput, ctx: Context = Non
             "repo_size_mb": size_mb,
             "layers_executed": layers_executed,
             "analysis": analysis,
-            "note": "API-based analysis (no clone). Set include_scoring=true for a literature-grounded originality estimate.",
+            "note": _deep_search_note(params.include_scoring, originality),
         }
         if originality is not None:
             result["originality"] = originality
