@@ -5118,6 +5118,22 @@ async def research_match_cold_search(params: ColdSearchInput, ctx: Context = Non
     }, indent=2)
 
 
+def _deep_search_disclaimer(novelty_grounding: Optional[str]) -> str:
+    """What the originality estimate of deep_search rests on, given where its novelty
+    reference came from ("openalex", "openalex+corpus", "corpus" or "none")."""
+    grounding = str(novelty_grounding or "none")
+    if grounding.startswith("openalex"):
+        novelty = "OT novelty is grounded in real literature"
+    elif grounding == "corpus":
+        novelty = ("No published works were retrieved, so OT novelty is compared with other "
+                   "registered work only")
+    else:
+        novelty = ("No published works were retrieved (the literature service returned nothing "
+                   "or was unavailable), so OT novelty is a neutral placeholder, not a measurement")
+    return ("Estimate from public repo metadata (description/README/topics). "
+            f"{novelty}; OFC is inferred from declared languages only and is a rough lower bound.")
+
+
 def _deep_search_note(scoring_requested: bool, originality: Optional[Dict[str, Any]]) -> str:
     """One line saying what this deep_search answer holds, so it never suggests asking for
     something the caller already asked for."""
@@ -5125,7 +5141,15 @@ def _deep_search_note(scoring_requested: bool, originality: Optional[Dict[str, A
     if not scoring_requested:
         return f"{base} Set include_scoring=true for a literature-grounded originality estimate."
     if originality and "ot_score" in originality:
-        return f"{base} The literature-grounded originality estimate is under 'originality'."
+        grounding = str(originality.get("novelty_grounding") or "none")
+        if grounding.startswith("openalex"):
+            return f"{base} The literature-grounded originality estimate is under 'originality'."
+        if grounding == "corpus":
+            return (f"{base} The originality estimate is under 'originality'. No published works "
+                    "were retrieved, so its novelty is compared with other registered work only.")
+        return (f"{base} The originality estimate is under 'originality', but it is NOT grounded "
+                "in literature: no published works were retrieved this time, so its novelty part "
+                "is a neutral placeholder. Call again later.")
     if originality and originality.get("status") == "warming_up":
         return (f"{base} The originality estimate is not ready yet: see 'originality' and call "
                 "again with include_scoring=true.")
@@ -5314,11 +5338,7 @@ async def research_match_deep_search(params: DeepSearchInput, ctx: Context = Non
                     "reference_works": scores.get("reference_works"),
                     "similarity_method": scores.get("similarity_method"),
                     "scoring_version": scores.get("scoring_version"),
-                    "disclaimer": (
-                        "Estimate from public repo metadata (description/README/topics). "
-                        "OT novelty is grounded in real literature; OFC is inferred from "
-                        "declared languages only and is a rough lower bound."
-                    ),
+                    "disclaimer": _deep_search_disclaimer(scores.get("novelty_grounding")),
                 }
                 layers_executed["scoring"] = True
             except EmbeddingsWarmingUp as e:
