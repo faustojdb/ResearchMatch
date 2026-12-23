@@ -760,6 +760,69 @@ atexit.register(_close_shared_embeddings)
 # DATABASE INITIALIZATION
 # =============================================================================
 
+# What a stored commit keeps about how its novelty was scored (see _novelty_report).
+NOVELTY_RECORD_COLUMNS = (
+    "novelty_grounding TEXT", "reference_works INTEGER",
+    "similarity_method TEXT", "scoring_version TEXT",
+)
+
+
+def _novelty_record(scores: Dict[str, Any]) -> Dict[str, Any]:
+    """The fields of an evaluation that are stored with the commit."""
+    grounding = str(scores.get("novelty_grounding") or "none")
+    return {
+        "novelty_grounding": grounding,
+        "reference_works": int(scores.get("reference_works") or 0),
+        # With nothing to compare against, no similarity was computed at all: do not
+        # record the engine's idle state ("jaccard-fallback") as if it had been used.
+        "similarity_method": scores.get("similarity_method") if grounding != "none" else None,
+        "scoring_version": scores.get("scoring_version"),
+    }
+
+
+def _novelty_report(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Say what the novelty part of a commit's OT score was compared with.
+
+    `record` is an evaluation result or a stored commit. `novelty_grounding` is "openalex",
+    "openalex+corpus", "corpus" or "none"; a stored commit from before this was recorded
+    has none of the fields and is reported as "unknown" rather than guessed.
+    """
+    raw = record.get("novelty_grounding")
+    if raw is None:
+        return {
+            "grounding": "unknown",
+            "literature_grounded": None,
+            "explanation": ("This commit was scored before Research Match recorded what its "
+                            "novelty was compared with. Submit it again to get a score that says."),
+        }
+    grounding = str(raw)
+    count = int(record.get("reference_works") or 0)
+    if grounding == "openalex":
+        explanation = f"Novelty was compared with {count} published works from OpenAlex."
+    elif grounding == "openalex+corpus":
+        explanation = (f"Novelty was compared with {count} reference texts: published works from "
+                       "OpenAlex and other registered commits in this domain.")
+    elif grounding == "corpus":
+        explanation = (f"No published works were retrieved, so novelty was compared with {count} "
+                       "other registered commits only. Submit the commit again later to have it "
+                       "scored against the literature; that creates a new version.")
+    else:
+        grounding = "none"
+        explanation = ("No published works were retrieved (the literature service returned nothing "
+                       "or was unavailable) and there is no other registered commit in this domain, "
+                       "so the novelty part of the OT score is a neutral placeholder, not a "
+                       "measurement. Submit the commit again later to have it scored against the "
+                       "literature; that creates a new version.")
+    return {
+        "grounding": grounding,
+        "literature_grounded": grounding.startswith("openalex"),
+        "reference_works": count,
+        "similarity_method": record.get("similarity_method"),
+        "scoring_version": record.get("scoring_version"),
+        "explanation": explanation,
+    }
+
+
 def init_database(db_path: str) -> sqlite3.Connection:
     """Initialize SQLite database with Research Match schema."""
     # The plugin stores its database under ${CLAUDE_PLUGIN_DATA}, which may not exist
@@ -1040,6 +1103,14 @@ def init_database(db_path: str) -> sqlite3.Connection:
 
     # Migration: add git refs to research_commits (NEED-08)
     for col in ("git_repo_url TEXT", "git_commit_hash TEXT"):
+        try:
+            conn.execute(f"ALTER TABLE research_commits ADD COLUMN {col}")
+        except sqlite3.OperationalError:
+            pass  # Column already exists
+
+    # Migration: record what each commit's novelty was compared with. NULL on commits
+    # scored before this existed.
+    for col in NOVELTY_RECORD_COLUMNS:
         try:
             conn.execute(f"ALTER TABLE research_commits ADD COLUMN {col}")
         except sqlite3.OperationalError:
@@ -4012,7 +4083,10 @@ async def research_match_register(params: RegisterInput, ctx: Context = None) ->
         "HONEST solidity declaration builds reputation — collaborators will rate honesty later. "
         "Required fields: domain (e.g. 'machine learning'), problem (min 10 chars). "
         "All other fields are optional but improve score accuracy. "
-        "Each submission creates a new version — previous versions are preserved."
+        "Each submission creates a new version — previous versions are preserved. "
+        "The answer's 'novelty' block says what the novelty was compared with; when "
+        "literature_grounded is false (no published works could be retrieved), tell the user: "
+        "the saved OT score is then not a literature-based measurement."
     ),
     annotations={
         "title": "Submit Research Commit",
@@ -4038,7 +4112,8 @@ async def research_match_submit_commit(params: SubmitCommitInput, ctx: Context =
             - overall_solidity (optional, default 'speculative'): Overall maturity level
 
     Returns:
-        str: JSON with commit_id, version, OT/OFC scores, solidity impact, and breakdowns
+        str: JSON with commit_id, version, OT/OFC scores, solidity impact, breakdowns, and
+             `novelty` (what the novelty was compared with; see _novelty_report)
     """
     db = _get_db(ctx)
     datastore = _get_datastore(ctx)
@@ -4066,6 +4141,7 @@ async def research_match_submit_commit(params: SubmitCommitInput, ctx: Context =
 
     # AI Evaluation (in production: runs inside TEE enclave)
     scores = await evaluator.evaluate_commit(commit_data, user_id)
+    novelty_record = _novelty_record(scores)
 
     commit_id = str(uuid.uuid4())
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -4097,6 +4173,7 @@ async def research_match_submit_commit(params: SubmitCommitInput, ctx: Context =
             "solidity_impact": json.dumps(scores["solidity_impact"]),
             "git_repo_url": params.git_repo_url,
             "git_commit_hash": params.git_commit_hash,
+            **novelty_record,
             "is_latest": True,
             "created_at": now_iso,
         }
@@ -4116,8 +4193,10 @@ async def research_match_submit_commit(params: SubmitCommitInput, ctx: Context =
              code_languages, adhoc_summary, adhoc_connections, cherry_picking,
              solidity_levels, overall_solidity,
              content_hash, ot_score, ofc_score, ot_breakdown, ofc_breakdown,
-             solidity_impact, git_repo_url, git_commit_hash)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             solidity_impact, git_repo_url, git_commit_hash,
+             novelty_grounding, reference_works, similarity_method, scoring_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?)
         """, (
             commit_id, user_id, version,
             params.domain, params.subdomain, params.problem, params.hypothesis,
@@ -4131,9 +4210,14 @@ async def research_match_submit_commit(params: SubmitCommitInput, ctx: Context =
             json.dumps(scores["ot_breakdown"]), json.dumps(scores["ofc_breakdown"]),
             json.dumps(scores["solidity_impact"]),
             params.git_repo_url, params.git_commit_hash,
+            novelty_record["novelty_grounding"], novelty_record["reference_works"],
+            novelty_record["similarity_method"], novelty_record["scoring_version"],
         ))
         db.commit()
 
+    novelty = _novelty_report(novelty_record)
+    solidity_advice = ("Solidity levels affect score confidence. Honest declaration builds your "
+                       "reputation over time.")
     result = {
         "status": "evaluated",
         "commit_id": commit_id,
@@ -4154,9 +4238,16 @@ async def research_match_submit_commit(params: SubmitCommitInput, ctx: Context =
             "ot_multiplier": scores["solidity_impact"]["ot_multiplier"],
             "ofc_multiplier": scores["solidity_impact"]["ofc_multiplier"],
         },
+        "novelty": novelty,
         "profile_summary": f"OT: {scores['ot_score']}% / OFC: {scores['ofc_score']}% (solidity: {overall_sol})",
-        "message": "Your Research Commit has been evaluated. Solidity levels affect score confidence. Honest declaration builds your reputation over time."
+        "message": f"Your Research Commit has been evaluated. {solidity_advice}",
     }
+    if not novelty["literature_grounded"]:
+        # Lead with it: this score was saved and is the one matching will use.
+        result["message"] = (
+            "Your Research Commit has been evaluated and saved, but its novelty was NOT compared "
+            f"with published literature. {novelty['explanation']} {solidity_advice}"
+        )
     if params.git_repo_url:
         result["git_repo_url"] = params.git_repo_url
     if params.git_commit_hash:
@@ -4188,7 +4279,7 @@ async def research_match_my_profile(ctx: Context = None) -> str:
 
     Returns:
         str: JSON with pseudonym, reputation (badge/score/ratings), latest commit scores,
-             OT/OFC breakdowns, solidity impact, and team list
+             OT/OFC breakdowns, solidity impact, what its novelty was compared with, and team list
     """
     db = _get_db(ctx)
     datastore = _get_datastore(ctx)
@@ -4260,6 +4351,7 @@ async def research_match_my_profile(ctx: Context = None) -> str:
             },
             "ot_breakdown": ot_breakdown,
             "ofc_breakdown": ofc_breakdown,
+            "novelty": _novelty_report(latest),
         },
         "teams": [dict(t) for t in teams],
     }
