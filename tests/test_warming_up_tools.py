@@ -135,10 +135,14 @@ class _EvaluatorStub:
 
 
 class _ScoringEvaluator:
+    def __init__(self, grounding: str = "openalex", reference_works: int = 7):
+        self.grounding = grounding
+        self.reference_works = reference_works
+
     async def evaluate_commit(self, commit_data, user_id):
-        return {"ot_score": 41.0, "ofc_score": 50.0, "novelty_grounding": "openalex",
-                "reference_works": 7, "similarity_method": "sentence-transformers",
-                "scoring_version": "3.0-openalex"}
+        return {"ot_score": 41.0, "ofc_score": 50.0, "novelty_grounding": self.grounding,
+                "reference_works": self.reference_works,
+                "similarity_method": "sentence-transformers", "scoring_version": "3.0-openalex"}
 
 
 class TestDeepSearchWhileWarming:
@@ -199,3 +203,45 @@ class TestDeepSearchNote:
         result = self._run(monkeypatch, _EvaluatorStub(RuntimeError("scoring is down")))
         assert self.HINT not in result["note"]
         assert "could not be computed" in result["note"]
+
+
+# =====================================================================
+# Note and disclaimer only claim literature grounding when there was some
+# =====================================================================
+
+class TestDeepSearchGroundingText:
+    _run = TestDeepSearchWhileWarming._run
+
+    @pytest.mark.parametrize("grounding", ["openalex", "openalex+corpus"])
+    def test_with_published_works_both_texts_say_grounded(self, monkeypatch, grounding):
+        result = self._run(monkeypatch, _ScoringEvaluator(grounding))
+        assert "literature-grounded" in result["note"]
+        assert "OT novelty is grounded in real literature" in result["originality"]["disclaimer"]
+
+    def test_without_any_reference_neither_text_claims_grounding(self, monkeypatch):
+        result = self._run(monkeypatch, _ScoringEvaluator("none", reference_works=0))
+        originality = result["originality"]
+        assert originality["novelty_grounding"] == "none"
+        assert originality["reference_works"] == 0
+        assert "literature-grounded" not in result["note"]
+        assert "NOT grounded in literature" in result["note"]
+        assert "Call again later" in result["note"]
+        assert "is grounded in real literature" not in originality["disclaimer"]
+        assert "neutral placeholder" in originality["disclaimer"]
+
+    def test_with_registered_work_only_it_says_what_it_was_compared_with(self, monkeypatch):
+        result = self._run(monkeypatch, _ScoringEvaluator("corpus", reference_works=2))
+        assert "literature-grounded" not in result["note"]
+        assert "registered work only" in result["note"]
+        assert "is grounded in real literature" not in result["originality"]["disclaimer"]
+        assert "registered work only" in result["originality"]["disclaimer"]
+
+    def test_a_missing_grounding_field_is_treated_as_none(self):
+        assert "neutral placeholder" in server._deep_search_disclaimer(None)
+        assert "NOT grounded" in server._deep_search_note(True, {"ot_score": 1.0})
+
+    def test_every_disclaimer_keeps_the_metadata_and_ofc_caveats(self):
+        for grounding in ("openalex", "openalex+corpus", "corpus", "none", None):
+            text = server._deep_search_disclaimer(grounding)
+            assert text.startswith("Estimate from public repo metadata")
+            assert "OFC is inferred from declared languages only" in text
