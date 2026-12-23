@@ -25,7 +25,7 @@ import threading
 import time
 import functools
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 from contextlib import asynccontextmanager
 from enum import Enum
 import urllib.request
@@ -41,6 +41,7 @@ from mcp.server.fastmcp import FastMCP, Context
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 from .datastore import DataStore, Record
+from .domains import canonical_domain, domain_key
 from .openalex_client import OpenAlexClient
 
 
@@ -268,6 +269,29 @@ WEAKNESS_BONUS_COEFFICIENT = 0.15
 PEER_GREEN_FLOOR = 70        # Both >= 70 on OT AND on OFC → GREEN (par fuerte)
 PEER_YELLOW_FLOOR = 60       # Both >= 60 on OT AND on OFC → YELLOW (par sólido)
 PEER_WEAK_AXIS_FLOOR = 45    # Shared >= PEER_GREEN_FLOOR on one axis and >= 45 on the other → YELLOW
+
+# Base similarity (0-100) = domain + subdomain + problem. A candidate in the SAME domain
+# (the same name, however it was typed) only has to reach MIN_BASE_SIMILARITY, which the
+# domain weight alone guarantees. A candidate in ANOTHER domain gets the domain weight
+# scaled by how close the two domain names are, and has to reach CROSS_DOMAIN_BASE_FLOOR:
+# the domain names and the problem statements must add up to real evidence.
+#
+# The floor was set on 2026-12-23 against all-MiniLM-L6-v2: 30 pairs of related domain
+# names scored a median of 0.60 and 24 unrelated pairs a median of 0.24, but names sharing
+# a generic word ("computer science" / "political science", "software engineering" / "civil
+# engineering") reached 0.54, so the domain name alone cannot decide. With the problem
+# statements added (16 sample commits, 120 pairs), the unrelated pairs topped out at 24.0
+# and the related ones started at 26.6. A small, hand-written sample: tune it against real
+# commits. Under the Jaccard fallback the same floor admits little more than near-identical
+# wording, so without the model the matcher mostly crosses spelling variants only.
+BASE_DOMAIN_WEIGHT = 40.0
+BASE_SUBDOMAIN_WEIGHT = 30.0
+BASE_PROBLEM_WEIGHT = 30.0
+MIN_BASE_SIMILARITY = 20.0
+CROSS_DOMAIN_BASE_FLOOR = 26.0
+# Latest commits of other users compared in one find_matches call. Same-domain candidates
+# always come first; beyond this many users, related domains are searched in a subset.
+MATCH_POOL_LIMIT = 300
 
 # Rating constants
 RATING_MIN = 1
@@ -652,6 +676,28 @@ class EmbeddingEngine:
                 self._on_worker_failure(e)
         sims = [self._jaccard_similarity(query, c) for c in cands]
         return {"max": max(sims), "avg": sum(sims) / len(sims), "n": len(sims)}
+
+    def similarities(self, query: str, candidates: List[str]) -> List[float]:
+        """Similarity of `query` against each of `candidates`, in the same order.
+
+        One request to the worker for the whole list. An empty candidate (or an empty
+        query) scores 0.0. Jaccard word overlap when the worker is unavailable.
+        """
+        cands = [c or "" for c in candidates]
+        if not query or not any(cands):
+            return [0.0] * len(cands)
+        if self._ensure_model():
+            try:
+                with self._lock:
+                    reply = self._request({"op": "scores", "query": query, "candidates": cands})
+                values = reply.get("values") if reply.get("ok") else None
+                if isinstance(values, list) and len(values) == len(cands):
+                    return [max(0.0, min(1.0, float(v))) for v in values]
+                self._logger.warning("Embedding worker error: %s",
+                                     reply.get("error") or "malformed answer to 'scores'")
+            except Exception as e:  # noqa: BLE001
+                self._on_worker_failure(e)
+        return [self._jaccard_similarity(query, c) if c else 0.0 for c in cands]
 
     def _on_worker_failure(self, exc: Exception) -> None:
         self._logger.warning("Embedding worker failed (%s). Using Jaccard fallback from now on.", exc)
@@ -1670,41 +1716,25 @@ class MatchingEngine:
 
         user_commit = dict(user_commit)
 
-        # Find commits in same/similar domain
-        if self.datastore:
-            candidates = await self.datastore.find_candidate_commits_in_domain(
-                user_id, user_commit["domain"])
-        else:
-            candidates = self.db.execute("""
-                SELECT rc.*, u.pseudonym, u.reputation_score,
-                       u.total_ratings_received, u.avg_honesty, u.avg_quality, u.avg_effort
-                FROM research_commits rc
-                JOIN users u ON rc.user_id = u.id
-                WHERE rc.user_id != ?
-                AND rc.domain = ?
-                AND rc.id IN (
-                    SELECT id FROM research_commits
-                    GROUP BY user_id
-                    HAVING version = MAX(version)
-                )
-                ORDER BY rc.created_at DESC
-                LIMIT ?
-            """, (user_id, user_commit["domain"], limit * 3)).fetchall()
+        candidates = await self._candidate_pool(user_id, user_commit["domain"])
 
         def _score_candidates() -> List[Dict[str, Any]]:
+            domain_sims, problem_sims = self._pool_similarities(user_commit, candidates)
             found = []
-            for candidate in candidates:
-                match_data = self._calculate_match(user_commit, dict(candidate))
+            for candidate, domain_sim, problem_sim in zip(candidates, domain_sims, problem_sims):
+                match_data = self._calculate_match(user_commit, candidate,
+                                                   domain_sim=domain_sim, problem_sim=problem_sim)
                 if match_data:
                     found.append(match_data)
             return found
 
-        # Off the event loop: base similarity may wait for the embedding worker.
+        # Off the event loop: the similarities may wait for the embedding worker.
         matches = await asyncio.to_thread(_score_candidates)
 
-        # Sort by complementarity score descending
-        matches.sort(key=lambda m: m["complementarity_score"], reverse=True)
+        # Most complementary first; between equals, the closer field first.
+        matches.sort(key=lambda m: (m["complementarity_score"], m["base_similarity"]), reverse=True)
         result = matches[:limit]
+        await self._attach_profiles(result, candidates)
 
         match_logger.info("find_matches for user %s: %d candidates, %d matches returned",
                           user_id[:8], len(candidates), len(result))
@@ -1714,12 +1744,117 @@ class MatchingEngine:
                               m["a_gains_from_b"], m["b_gains_from_a"], m["complementarity_score"])
         return result
 
-    def _calculate_match(self, user_commit: Dict, candidate_commit: Dict) -> Optional[Dict]:
-        """Calculate match quality between two commits."""
+    async def _candidate_pool(self, user_id: str, domain: str) -> List[Dict[str, Any]]:
+        """Latest commit of each other user that is worth comparing: same domain first.
+
+        Every commit stored under exactly this domain name (as before), then the latest
+        commits of other users whatever their domain, up to MATCH_POOL_LIMIT. Which of the
+        second group are close enough is decided by `_calculate_match`.
+        """
+        if self.datastore:
+            same = await self.datastore.find_candidate_commits_in_domain(user_id, domain)
+            others = await self.datastore.find_latest_commits(user_id, MATCH_POOL_LIMIT)
+            pool: List[Dict[str, Any]] = []
+            seen = set()
+            for record in list(same) + list(others):
+                candidate = dict(record)
+                uid = candidate.get("user_id")
+                if not uid or uid == user_id or uid in seen:
+                    continue
+                seen.add(uid)
+                pool.append(candidate)
+            return pool
+        rows = self.db.execute("""
+            SELECT rc.*, u.pseudonym, u.reputation_score,
+                   u.total_ratings_received, u.avg_honesty, u.avg_quality, u.avg_effort
+            FROM research_commits rc
+            JOIN users u ON rc.user_id = u.id
+            WHERE rc.user_id != ?
+            AND rc.version = (SELECT MAX(version) FROM research_commits WHERE user_id = rc.user_id)
+            ORDER BY (rc.domain = ?) DESC, rc.created_at DESC
+            LIMIT ?
+        """, (user_id, domain, MATCH_POOL_LIMIT)).fetchall()
+        return [dict(row) for row in rows]
+
+    def _pool_similarities(self, user_commit: Dict,
+                           candidates: List[Dict]) -> Tuple[List[float], List[float]]:
+        """Domain and problem similarity (0.0-1.0) of the user's commit against each candidate.
+
+        Two requests to the embedding worker for the whole pool, instead of two per
+        candidate: one for the distinct domain names that are not the user's own, one for
+        the problem statements.
+        """
+        user_key = domain_key(user_commit.get("domain"))
+        user_name = canonical_domain(user_commit.get("domain"))
+        other_names: Dict[str, float] = {}
+        for candidate in candidates:
+            key = domain_key(candidate.get("domain"))
+            if key and user_key and key != user_key:
+                other_names.setdefault(canonical_domain(candidate.get("domain")), 0.0)
+        if other_names:
+            names = list(other_names)
+            other_names.update(zip(names, self.embeddings.similarities(user_name, names)))
+
+        domain_sims = []
+        for candidate in candidates:
+            key = domain_key(candidate.get("domain"))
+            if not key or not user_key:
+                domain_sims.append(0.0)
+            elif key == user_key:
+                domain_sims.append(1.0)
+            else:
+                domain_sims.append(other_names[canonical_domain(candidate.get("domain"))])
+
+        problem_sims = self.embeddings.similarities(
+            user_commit.get("problem") or "", [c.get("problem") or "" for c in candidates])
+        return domain_sims, problem_sims
+
+    async def _attach_profiles(self, matches: List[Dict[str, Any]],
+                               candidates: List[Dict[str, Any]]) -> None:
+        """Fill in the pseudonym and reputation of matches whose commit came without them.
+
+        `find_latest_commits` returns bare commits: reading a user document for every
+        commit in the pool would cost one read each, so only the returned matches are joined.
+        """
+        if not self.datastore:
+            return
+        by_user = {c.get("user_id"): c for c in candidates}
+        for match in matches:
+            if "pseudonym" in by_user.get(match["candidate_user_id"], {}):
+                continue
+            user = await self.datastore.get_user_by_id(match["candidate_user_id"])
+            if not user:
+                continue
+            match["candidate_pseudonym"] = user.get("pseudonym") or match["candidate_pseudonym"]
+            match["candidate_reputation"] = user.get("reputation_score", 100)
+            match["candidate_total_ratings"] = user.get("total_ratings_received", 0)
+            match["candidate_avg_honesty"] = user.get("avg_honesty", 0)
+
+    def _domain_similarity(self, domain_a: Optional[str], domain_b: Optional[str]) -> float:
+        """1.0 for the same field however it was typed, else how close the two names are."""
+        key_a, key_b = domain_key(domain_a), domain_key(domain_b)
+        if not key_a or not key_b:
+            return 0.0
+        if key_a == key_b:
+            return 1.0
+        return self.embeddings.similarity(canonical_domain(domain_a), canonical_domain(domain_b))
+
+    def _calculate_match(self, user_commit: Dict, candidate_commit: Dict, *,
+                         domain_sim: Optional[float] = None,
+                         problem_sim: Optional[float] = None) -> Optional[Dict]:
+        """Calculate match quality between two commits.
+
+        `domain_sim` / `problem_sim` (0.0-1.0) may be passed when the caller already has
+        them for the whole pool; otherwise they are computed here.
+        """
         # Phase 1: Base similarity
-        base_sim = self._base_similarity(user_commit, candidate_commit)
-        if base_sim < 20:  # Too different to match
-            return None
+        if domain_sim is None:
+            domain_sim = self._domain_similarity(user_commit.get("domain"), candidate_commit.get("domain"))
+        base_sim = self._base_similarity(user_commit, candidate_commit,
+                                         domain_sim=domain_sim, problem_sim=problem_sim)
+        same_field = domain_sim >= 1.0
+        if base_sim < (MIN_BASE_SIMILARITY if same_field else CROSS_DOMAIN_BASE_FLOOR):
+            return None  # Too different to match
 
         # Phase 2: Complementarity
         user_ot = user_commit.get("ot_score", 50) or 50
@@ -1759,26 +1894,37 @@ class MatchingEngine:
             "candidate_ofc": round(cand_ofc, 1),
             "candidate_domain": candidate_commit["domain"],
             "candidate_subdomain": candidate_commit.get("subdomain", ""),
+            # "same": the same field, however each side typed it. "related": another field,
+            # admitted because the domain names and the problems are close enough.
+            "domain_match": "same" if same_field else "related",
+            "domain_similarity": round(domain_sim * 100, 1),
             "candidate_reputation": candidate_commit.get("reputation_score", 100),
             "candidate_total_ratings": candidate_commit.get("total_ratings_received", 0),
             "candidate_avg_honesty": candidate_commit.get("avg_honesty", 0),
             "candidate_solidity": candidate_commit.get("overall_solidity", "unknown"),
         }
 
-    def _base_similarity(self, a: Dict, b: Dict) -> float:
-        """Calculate how similar the theoretical base is using semantic similarity."""
-        score = 0.0
-        if a.get("domain") == b.get("domain"):
-            score += 40.0
-        if a.get("subdomain") and a.get("subdomain") == b.get("subdomain"):
-            score += 30.0
+    def _base_similarity(self, a: Dict, b: Dict, *, domain_sim: Optional[float] = None,
+                         problem_sim: Optional[float] = None) -> float:
+        """How close the theoretical base of two commits is (0-100).
 
-        # Problem similarity via embeddings (or Jaccard fallback)
-        prob_a = a.get("problem") or ""
-        prob_b = b.get("problem") or ""
-        if prob_a and prob_b:
-            sim = self.embeddings.similarity(prob_a, prob_b)
-            score += sim * 30.0
+        Domain (same field = full weight, another field = weight scaled by how close the
+        names are) + subdomain (same name, however typed) + problem statement similarity
+        via embeddings, or Jaccard when the model is unavailable.
+        """
+        if domain_sim is None:
+            domain_sim = self._domain_similarity(a.get("domain"), b.get("domain"))
+        score = BASE_DOMAIN_WEIGHT * domain_sim
+
+        subdomain = domain_key(a.get("subdomain"))
+        if subdomain and subdomain == domain_key(b.get("subdomain")):
+            score += BASE_SUBDOMAIN_WEIGHT
+
+        if problem_sim is None:
+            prob_a = a.get("problem") or ""
+            prob_b = b.get("problem") or ""
+            problem_sim = self.embeddings.similarity(prob_a, prob_b) if prob_a and prob_b else 0.0
+        score += problem_sim * BASE_PROBLEM_WEIGHT
 
         return min(100.0, score)
 
@@ -4127,7 +4273,8 @@ async def research_match_my_profile(ctx: Context = None) -> str:
 @mcp.tool(
     name="research_match_find_collaborators",
     description=(
-        "STEP 3 — Find researchers with COMPLEMENTARY skills in the same domain. "
+        "STEP 3 — Find researchers with COMPLEMENTARY skills in the same field or a related one "
+        "(each candidate says which: domain_match 'same' or 'related'). "
         "Requires at least one submitted commit (call research_match_submit_commit first). "
         "Returns candidates ranked by complementarity score, each with: "
         "bilateral semaphore (GREEN=high mutual benefit or strong peers, YELLOW=asymmetric, moderate or solid peers, RED=low benefit), "
@@ -4178,7 +4325,7 @@ async def research_match_find_collaborators(params: FindCollaboratorsInput, ctx:
     if not matches:
         return json.dumps({
             "candidates": [],
-            "message": "No matching candidates found yet. As more researchers join your domain, matches will appear."
+            "message": "No matching candidates found yet. As more researchers join your field or a related one, matches will appear."
         })
 
     # Store matches in DB for later reference
@@ -4240,6 +4387,7 @@ async def research_match_find_collaborators(params: FindCollaboratorsInput, ctx:
             "their_scores": f"OT: {m['candidate_ot']}% / OFC: {m['candidate_ofc']}%",
             "domain": m["candidate_domain"],
             "subdomain": m.get("candidate_subdomain", ""),
+            "domain_match": m.get("domain_match", "same"),
             "reputation": _reputation_badge(
                 m.get("candidate_reputation", 100),
                 m.get("candidate_total_ratings", 0)

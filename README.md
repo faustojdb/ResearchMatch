@@ -10,7 +10,7 @@ Research Match helps researchers, scientists, developers, and independent theori
 2. **Submit a Research Commit** describing your work — originality is scored on two axes:
    - **Theoretical Originality (OT)**: novelty of hypotheses, interdisciplinary connections, ad-hoc content
    - **Formal-Computational Originality (OFC)**: code quality, validation power, technical sophistication (self-declared)
-3. **Find Collaborators** — the matching engine identifies researchers with complementary strengths and assigns a bilateral semaphore (GREEN/YELLOW/RED)
+3. **Find Collaborators** — the matching engine identifies researchers with complementary strengths, in your field or a related one, and assigns a bilateral semaphore (GREEN/YELLOW/RED)
 4. **Collaborate** — accept requests, reveal work progressively, share files, generate contracts
 
 ## Features

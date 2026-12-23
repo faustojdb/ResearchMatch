@@ -61,6 +61,29 @@ peer rules. Ranking is still by complementarity; every match now reports the rul
 fired (`match_rule`). Covered by `tests/test_engines.py::TestMatchingSemaphore`. What is
 still open: tuning the floors against the first real cohort — they were set by reasoning
 about the solidity multipliers (a `speculative` commit caps near 60), not by data.
+**Engineering debt paid after 3.5.0 — matching across domains:** candidates used to be
+the commits whose `domain` was *the same string*, so "ML" never met "machine learning",
+and neither met "deep learning" — in a corpus this thin, most people had no one to be
+compared with. Now (`src/domains.py`, `MatchingEngine._candidate_pool`):
+- The same field typed differently is the same field: case, separators, accents, plain
+  plurals and a short list of unambiguous abbreviations (`DOMAIN_ALIASES`).
+- A candidate from another field is admitted when the two domain names and the two
+  problem statements add up to enough evidence (`CROSS_DOMAIN_BASE_FLOOR`). The domain
+  name alone cannot decide: "computer science" and "political science" look close to the
+  embedding model because of the shared word.
+- Every match says which case it is (`domain_match`: `same` or `related`).
+
+What is still open here:
+- The floor comes from a small sample written by hand (30 + 24 pairs of domain names, 16
+  commits), measured on all-MiniLM-L6-v2. Tune it against real commits.
+- The model is English-only: "aprendizaje automático" does not meet "machine learning".
+- Without the model (Jaccard fallback) only spelling variants and near-identical wording
+  cross.
+- The matcher compares against the latest commit of at most `MATCH_POOL_LIMIT` (300) other
+  users, same-domain ones first. Past that size, related domains are searched in an
+  arbitrary subset: it will need an index of domains instead of a scan.
+- Novelty scoring (`_get_corpus_async`) still reads only commits with exactly the same
+  domain string.
 
 ### Stage 2 — Search needs real ranking
 **Trigger:** `cold_search` on common queries returns enough results that plain keyword

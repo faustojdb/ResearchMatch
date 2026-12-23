@@ -347,6 +347,20 @@ class FirestoreDataStore(DataStore):
             results.append(rec)
         return results
 
+    async def find_latest_commits(
+        self, exclude_user_id: str, limit: int
+    ) -> list[Record]:
+        # One equality filter and no order_by, so no composite index is needed. One more
+        # than asked for, because the caller's own commit may be among them.
+        docs = (
+            self._commits_ref()
+            .where(filter=FieldFilter("is_latest", "==", True))
+            .limit(limit + 1)
+            .stream()
+        )
+        records = [_doc_to_record(doc) for doc in docs]
+        return [rec for rec in records if rec.get("user_id") != exclude_user_id][:limit]
+
     async def search_commits_by_keywords(
         self, keywords: list[str], limit: int = 10
     ) -> list[Record]:

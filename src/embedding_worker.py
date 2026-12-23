@@ -14,8 +14,10 @@ Protocol — one JSON object per line on stdin, one JSON object per line on stdo
         -> {"id": 2, "ok": true, "value": 0.42}
     {"id": 3, "op": "rank", "query": "text", "candidates": ["text", ...]}
         -> {"id": 3, "ok": true, "max": 0.7, "avg": 0.4, "n": 3}
-    {"id": 4, "op": "shutdown"}
-        -> {"id": 4, "ok": true}   (then the process exits)
+    {"id": 4, "op": "scores", "query": "text", "candidates": ["text", "", ...]}
+        -> {"id": 4, "ok": true, "values": [0.7, 0.0, ...]}   (one per candidate, in order)
+    {"id": 5, "op": "shutdown"}
+        -> {"id": 5, "ok": true}   (then the process exits)
 
 Any failure answers {"id": n, "ok": false, "error": "..."}; a failure to load the model at
 startup answers {"id": null, "ok": false, "fatal": true, "error": "..."} and exits with 1.
@@ -116,6 +118,18 @@ def handle(backend, model_name: str, req: dict) -> dict:
         q, rest = vectors[0], vectors[1:]
         sims = [_clamp(_dot(q, v)) for v in rest]
         return {"id": rid, "ok": True, "max": max(sims), "avg": sum(sims) / len(sims), "n": len(sims)}
+    if op == "scores":
+        # Like "rank", but one value per candidate and positions kept: an empty candidate
+        # scores 0.0 instead of being dropped, so the caller can zip the answer with its list.
+        query = req.get("query") or ""
+        cands = [c or "" for c in (req.get("candidates") or [])]
+        values = [0.0] * len(cands)
+        filled = [i for i, c in enumerate(cands) if c]
+        if query and filled:
+            vectors = backend.encode([query] + [cands[i] for i in filled])
+            for i, vec in zip(filled, vectors[1:]):
+                values[i] = _clamp(_dot(vectors[0], vec))
+        return {"id": rid, "ok": True, "values": values}
     if op == "shutdown":
         return {"id": rid, "ok": True, "shutdown": True}
     return {"id": rid, "ok": False, "error": f"unknown op {op!r}"}

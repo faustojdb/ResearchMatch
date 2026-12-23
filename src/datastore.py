@@ -183,6 +183,18 @@ class DataStore(abc.ABC):
         ...
 
     @abc.abstractmethod
+    async def find_latest_commits(
+        self, exclude_user_id: str, limit: int
+    ) -> list[Record]:
+        """Latest commit of up to ``limit`` other users, whatever their domain.
+
+        The pool the matcher compares against when it looks beyond the exact domain. No
+        user data is joined (the matcher fetches it for the few candidates it returns),
+        and no order is promised: past ``limit`` users the pool is an arbitrary subset.
+        """
+        ...
+
+    @abc.abstractmethod
     async def search_commits_by_keywords(
         self, keywords: list[str], limit: int = 10
     ) -> list[Record]:

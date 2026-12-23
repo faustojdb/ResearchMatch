@@ -199,6 +199,31 @@ class TestCommits:
         assert len(candidates) == 1
         assert candidates[0]["pseudonym"] == "bob"
 
+    async def test_find_latest_commits_crosses_domains(self, ds: FirestoreDataStore):
+        """The matcher's pool: the latest commit of other users, whatever their domain."""
+        uid_a = await self._make_user(ds, "alice")
+        uid_b = await self._make_user(ds, "bob")
+        uid_c = await self._make_user(ds, "carol")
+        await self._make_commit(ds, uid_a, domain="ml")
+        await self._make_commit(ds, uid_b, domain="statistics", version=1, is_latest=False)
+        latest_b = await self._make_commit(ds, uid_b, domain="deep learning", version=2)
+        latest_c = await self._make_commit(ds, uid_c, domain="medieval history")
+
+        pool = await ds.find_latest_commits(uid_a, 10)
+        assert {c["id"] for c in pool} == {latest_b, latest_c}
+        assert {c["domain"] for c in pool} == {"deep learning", "medieval history"}
+        assert all("pseudonym" not in c for c in pool), "user data is joined later, for the matches only"
+
+    async def test_find_latest_commits_respects_the_limit(self, ds: FirestoreDataStore):
+        uid_a = await self._make_user(ds, "alice")
+        await self._make_commit(ds, uid_a, domain="ml")
+        for i in range(4):
+            uid = await self._make_user(ds, f"other{i}")
+            await self._make_commit(ds, uid, domain=f"field {i}")
+        pool = await ds.find_latest_commits(uid_a, 2)
+        assert len(pool) == 2
+        assert all(c["user_id"] != uid_a for c in pool)
+
     async def test_search_commits_by_keywords_firestore_fallback(self, ds: FirestoreDataStore):
         uid = await self._make_user(ds, "searcher")
         await self._make_commit(ds, uid, domain="machine learning")
