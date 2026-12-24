@@ -198,8 +198,10 @@ class DataStore(abc.ABC):
     async def search_commits_by_keywords(
         self, keywords: list[str], limit: int = 10
     ) -> list[Record]:
-        """Full-text search across domain, subdomain, problem, hypothesis.
-        In SQLite: LIKE queries. In Firestore: Algolia search.
+        """Commits whose public text contains every keyword (case-insensitive substring).
+
+        In Firestore: Algolia when it is configured, otherwise a scan of the latest commit
+        of each user, matched on domain, subdomain and problem, newest first.
         Returns commits with pseudonym joined from users."""
         ...
 
