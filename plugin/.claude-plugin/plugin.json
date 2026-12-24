@@ -22,7 +22,7 @@
     "licensing",
     "academic"
   ],
-  "icon": "./assets/icon.png",
+  "icon": "./.claude-plugin/icon.png",
   "documentationUrl": "https://github.com/faustojdb/ResearchMatch#readme",
   "supportUrl": "https://github.com/faustojdb/ResearchMatch/issues",
   "privacyPolicyUrl": "https://github.com/faustojdb/ResearchMatch/blob/main/PRIVACY_POLICY.md"
