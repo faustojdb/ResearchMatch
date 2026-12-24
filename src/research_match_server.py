@@ -223,7 +223,7 @@ def _migrate_legacy_db(new_path: str) -> None:
         _logger.info("Migrated legacy database %s -> %s", _LEGACY_DB_PATH, new_path)
     except Exception as exc:  # never block startup on a failed migration
         _logger.warning("Legacy database migration skipped: %s", exc)
-SERVER_VERSION = "3.5.1"
+SERVER_VERSION = "3.5.2"
 
 # Scoring weights for Theoretical Originality (OT)
 OT_WEIGHTS = {
@@ -2351,8 +2351,8 @@ class PrepareCommitInput(BaseModel):
     """Input for the universal proforma generator."""
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    project_path: Optional[str] = Field(None, description="Absolute path to local project directory")
-    repo_url: Optional[str] = Field(None, description="GitHub URL to clone and analyze")
+    project_path: Optional[str] = Field(None, description="Absolute path to a local project directory (local install only; the hosted server does not read folders)")
+    repo_url: Optional[str] = Field(None, description="GitHub URL to clone and analyze (extract mode, local install only)")
     mode: str = Field("extract", description="Mode: 'extract' (analyze + prompt), 'validate' (check narrative), 'submit' (validate + submit)")
     narrative_json: Optional[str] = Field(None, description="JSON string of ProformaNarrativeData (for validate/submit modes)", max_length=NARRATIVE_JSON_MAX_LENGTH)
 
@@ -4000,17 +4000,16 @@ async def _compute_license(db: Optional[sqlite3.Connection], team_id: str,
 @mcp.tool(
     name="research_match_register",
     description=(
-        "STEP 1 OF THE RESEARCH MATCH FLOW — Call this tool FIRST before any other research_match tool. "
-        "Registers the user with a pseudonymous identity. "
-        "FIELDS: email (str, user's email — will be SHA-256 hashed, NEVER stored in plain text; required on a "
-        "local install, omitted on the hosted server where the user has signed in with Google). "
-        "OPTIONAL FIELDS: pseudonym (str, display name — auto-generated if omitted). "
-        "WARNING: Do NOT send 'name' — the field is called 'pseudonym'. Do NOT send 'domain' or any other extra field. "
-        "IMPORTANT: On a local install you MUST explicitly ask the user for their email before calling this tool. "
-        "Do NOT use emails from session context, account info, or any other source without the user typing it. "
-        "Ask: 'What email would you like to register with? It will be SHA-256 hashed and never stored in plain text.' "
-        "If the user is already registered (same email), returns existing profile (idempotent). "
-        "NEXT: guide user to research_match_analyze_work or research_match_submit_commit."
+        "STEP 1 OF THE RESEARCH MATCH FLOW — Registers the current user with a pseudonymous identity. "
+        "Submitting commits, matching and team tools require a registered user; the search tools do not. "
+        "On the hosted server no email is passed: the account is the Google account the user signed in with. "
+        "On a local install, email is required and has to be an address the user typed for this purpose in the "
+        "conversation (not one taken from session context or account info); it is SHA-256 hashed and never "
+        "stored in plain text. "
+        "Optional: pseudonym (str, display name — auto-generated if omitted). The field is called 'pseudonym', "
+        "not 'name'; extra fields such as 'domain' are rejected. "
+        "Idempotent: registering again with the same identity returns the existing profile. "
+        "Typical next steps: research_match_analyze_work, then research_match_submit_commit."
     ),
     annotations={
         "title": "Register on Research Match",
@@ -4075,18 +4074,18 @@ async def research_match_register(params: RegisterInput, ctx: Context = None) ->
     name="research_match_submit_commit",
     description=(
         "STEP 2 — Submit a structured Research Commit for literature-grounded originality scoring. "
-        "IMPORTANT: Call research_match_analyze_work FIRST to get the template, then fill it with the user's work context. "
+        "The field template comes from research_match_analyze_work. "
         "The commit is evaluated on two independent axes: "
         "Theoretical Originality (OT) — novelty of hypotheses, interdisciplinary connections, ad hoc content; "
         "Formal-Computational Originality (OFC) — code quality, formal methods, validation power. "
         "Solidity levels (proven/functional/speculative/adhoc/cherry_picked) affect score confidence via multipliers. "
-        "HONEST solidity declaration builds reputation — collaborators will rate honesty later. "
+        "Solidity is self-declared; collaborators rate its honesty later, which feeds reputation. "
         "Required fields: domain (e.g. 'machine learning'), problem (min 10 chars). "
         "All other fields are optional but improve score accuracy. "
         "Each submission creates a new version — previous versions are preserved. "
         "The answer's 'novelty' block says what the novelty was compared with; when "
-        "literature_grounded is false (no published works could be retrieved), tell the user: "
-        "the saved OT score is then not a literature-based measurement."
+        "literature_grounded is false (no published works could be retrieved), the saved OT score "
+        "is not a literature-based measurement, and the answer says so."
     ),
     annotations={
         "title": "Submit Research Commit",
@@ -4980,13 +4979,13 @@ async def research_match_rate_user(params: RateUserInput, ctx: Context = None) -
 @mcp.tool(
     name="research_match_analyze_work",
     description=(
-        "HELPER — Call this BEFORE research_match_submit_commit to get the Research Commit template. "
-        "Returns a structured template with all fields and instructions for filling each section. "
-        "After calling this, review the conversation context and help the user fill out each section "
-        "based on their current work. Then call research_match_submit_commit with the structured data. "
+        "HELPER — Returns the Research Commit template; meant to be called before research_match_submit_commit. "
+        "The template lists all fields with instructions for filling each section from the user's current work; "
+        "the filled data is what research_match_submit_commit takes. "
         "Includes solidity guide: proven (x1.0), functional (x0.85), speculative (x0.60), "
         "adhoc (x0.40), cherry_picked (x0.30). "
-        "IMPORTANT: Coach the user to be HONEST about solidity levels — their reputation depends on it."
+        "Solidity levels are self-declared and later rated by collaborators, so an honest declaration "
+        "protects the user's reputation."
     ),
     annotations={
         "title": "Analyze Current Work for Research Commit",
@@ -6908,14 +6907,15 @@ async def research_match_audit_log(params: AuditLogInput, ctx: Context = None) -
 @mcp.tool(
     name="research_match_prepare_commit",
     description=(
-        "STEP 1.5 — Universal proforma generator for Research Commits. "
-        "Analyzes ANY project (code repo, paper, dataset, theoretical framework) and produces "
-        "a standardized proforma with machine-extracted data + LLM prompt template. "
-        "Three modes: 'extract' — analyze project, return proforma + prompt for AI to fill. "
-        "'validate' — check filled narrative for completeness and quality. "
-        "'submit' — validate and auto-submit to research_match_submit_commit. "
-        "Accepts local path (project_path) or GitHub URL (repo_url). "
-        "Example: mode='extract', project_path='/path/to/repo'."
+        "STEP 1.5 — Proforma generator for Research Commits. Three modes: "
+        "'validate' — check a filled narrative (narrative_json) for completeness and quality. "
+        "'submit' — validate the narrative and submit it as a Research Commit. "
+        "'extract' — local installs only: analyze a project (code repo, paper, dataset, theoretical framework) "
+        "from a folder (project_path) or a GitHub URL (repo_url) and return a standardized proforma with "
+        "machine-extracted data plus a prompt template for filling the narrative. "
+        "The hosted server does not read folders or clone repositories, so 'extract' and project_path return "
+        "an error there; research_match_deep_search collects a public repository's facts instead. "
+        "Example: mode='validate', narrative_json='{...}'."
     ),
     annotations={
         "title": "Prepare Research Commit (Proforma)",
@@ -7920,7 +7920,7 @@ async def research_match_disconnect_github(params: DisconnectGitHubInput, ctx: C
         "The server version is captured automatically in every report. "
         "EXAMPLE: report_bug(error_message='cold_search returns empty results for valid queries', "
         "tool_name='research_match_cold_search', severity='high'). "
-        "Use this tool whenever you encounter unexpected errors or behavior."
+        "Meant for when the user wants to report unexpected errors or behavior."
     ),
     annotations={
         "title": "Report a Bug",

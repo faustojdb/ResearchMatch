@@ -66,7 +66,7 @@ URL `https://research-match-77626397872.us-central1.run.app`.
 2. **Build** the image from the release commit (the Dockerfile needs no change):
 
    ```bash
-   gcloud builds submit --tag us-central1-docker.pkg.dev/research-match-41e91/research-match/server:v3.5.1 .
+   gcloud builds submit --tag us-central1-docker.pkg.dev/research-match-41e91/research-match/server:v3.5.2 .
    ```
 
 3. **Deploy** with the three OAuth settings, keeping the existing ones, on a single
@@ -74,7 +74,7 @@ URL `https://research-match-77626397872.us-central1.run.app`.
 
    ```bash
    gcloud run deploy research-match --region us-central1 \
-     --image us-central1-docker.pkg.dev/research-match-41e91/research-match/server:v3.5.1 \
+     --image us-central1-docker.pkg.dev/research-match-41e91/research-match/server:v3.5.2 \
      --update-env-vars RESEARCH_MATCH_PUBLIC_URL=https://research-match-77626397872.us-central1.run.app,RESEARCH_MATCH_GOOGLE_CLIENT_ID=<client id> \
      --update-secrets RESEARCH_MATCH_GOOGLE_CLIENT_SECRET=research-match-google-client-secret:latest \
      --max-instances 1 --quiet
@@ -92,7 +92,7 @@ URL `https://research-match-77626397872.us-central1.run.app`.
      https://research-match-77626397872.us-central1.run.app/health
    ```
 
-   Expect `"version": "3.5.1"` and `"auth": "oauth"`. Anything else: stop here.
+   Expect `"version": "3.5.2"` and `"auth": "oauth"`. Anything else: stop here.
 
 5. **Open the service** — Cloud Run stops asking for a Google identity token, and the
    server's own OAuth becomes the only gate:
@@ -132,18 +132,39 @@ claude plugin validate ./plugin --strict
 Portal: [claude.ai/directory/manage](https://claude.ai/directory/manage) → Envíos /
 Submissions → Research Match.
 
-The existing submission points at the repository root. One of its findings ("Runs an npx
-or uvx package") belongs to the *first submitted version*, and the Review tab says a new
-commit may not clear it: *"If the plugin has never been live and a new commit is refused
-too, withdraw the submission under Settings and submit again."* The plugin has never been
-live, so the clean route is:
+The directory asks for **two submissions** when a plugin points at a remote server its
+author runs ([Publish to the directory](https://claude.com/docs/directory/publish)): the
+server as an *MCP connector*, and the plugin as a *Plugin bundle*, both from the same
+account, so the two listings can be paired.
 
-1. **Validate without committing to anything**: *Submit new → Plugin bundle*, repository
-   `faustojdb/ResearchMatch`, **plugin path `plugin`**, branch `main`, then **Validate**.
-   Nothing is submitted until you choose to. Fix anything marked Blocking and re-validate.
-2. If validation is clean: **withdraw** the old submission (its Settings tab), then submit
-   the new one. Withdrawing closes any open appeal and cannot be undone, so do it only
-   after step 1 is clean.
+**A. The server, as an MCP connector** (*Submit new → MCP connector*, seven steps;
+[Submit a connector](https://claude.com/docs/connectors/building/submission),
+[review criteria](https://claude.com/docs/connectors/building/review-criteria)):
+
+- *Source*: first add the server in Claude as a custom connector
+  (`https://research-match-77626397872.us-central1.run.app/mcp`, OAuth is detected, client
+  registration is automatic), then pick it in the list. Same URL for everyone;
+  authentication always required; dynamic client registration.
+- *Content*: the portal reads the tools live. Checked on 2026-12-23 against 3.5.1: 27
+  tools, 10 read-only and 17 write, none flagged. The policy scan runs after submitting,
+  and it reads the descriptions: they must describe, not instruct (see the criteria).
+- *Listing*: documentation URL, privacy policy URL, support contact, icon.
+- *Test & launch* asks you to confirm that you ran **every** tool, through MCP Inspector
+  or as a custom connector in Claude. Do it on the deployed version you are submitting.
+- Do not type credentials into the portal.
+
+**B. The plugin, as a Plugin bundle.** The existing submission points at the repository
+root and cannot pass from an unverified organization (§1). `plugin/` is a different
+folder, so it is a submission of its own:
+
+1. **Validate without committing to anything**: *Submit new → Plugin bundle*, paste
+   `https://github.com/faustojdb/ResearchMatch/tree/main/plugin` as the repository (the
+   portal fills in the path and the branch), then **Validate**. Nothing is submitted until
+   you choose to. Checked on 2026-12-23 at `cf4113b`: passed, no blocking finding and no
+   hold, four warnings about listing-only fields in `plugin.json`; the name check passed
+   with the old submission still in place.
+2. **Withdraw** the old root submission (its Settings tab) when the new one is in.
+   Withdrawing closes any open appeal.
 3. **Listing details** are read from `plugin/.claude-plugin/plugin.json` and
    `plugin/README.md`.
 4. **Data handling** — honest answers for the hosted plugin:
