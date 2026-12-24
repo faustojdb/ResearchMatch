@@ -38,6 +38,7 @@ import hmac
 import html
 import logging
 import os
+import random
 import secrets
 import time
 from dataclasses import dataclass
@@ -72,6 +73,11 @@ FLOW_TTL = 10 * 60               # from /authorize to the consent decision
 AUTH_CODE_TTL = 5 * 60           # authorization code, until it is exchanged at /token
 ACCESS_TOKEN_TTL = 60 * 60       # access token
 REFRESH_TOKEN_TTL = 30 * 24 * 60 * 60  # refresh token; rotated on every use
+
+# FirestoreOAuthStore.take: pauses, in seconds, before each further round of the
+# transaction when Firestore keeps aborting it and the record is still there. One round
+# is the client's own attempts (5), so the bound is ``len(TAKE_RETRY_DELAYS) + 1`` rounds.
+TAKE_RETRY_DELAYS = (0.05, 0.2)
 
 START_PATH = "/oauth/start"
 GOOGLE_CALLBACK_PATH = "/oauth/google/callback"
@@ -266,6 +272,7 @@ class FirestoreOAuthStore:
         return self._unwrap(self._ref(kind, key).get())
 
     def _take_sync(self, kind: str, key: str) -> Optional[Dict[str, Any]]:
+        from google.api_core.exceptions import Aborted  # type: ignore[import-untyped]
         from google.cloud import firestore  # type: ignore[import-untyped]
 
         ref = self._ref(kind, key)
@@ -278,7 +285,27 @@ class FirestoreOAuthStore:
             transaction.delete(ref)
             return self._unwrap(snapshot)
 
-        return consume(self._db().transaction())
+        # Callers racing for one record make Firestore abort the losing transactions
+        # (ABORTED). The client retries a commit a few times and then gives up with a
+        # ValueError caused by the last abort; an abort outside the commit is raised as
+        # it is. Losing that race is an ordinary outcome, not an error: if the record is
+        # gone, another caller took it and this one answers None. If it is still there,
+        # nobody has won yet, so run the transaction again, a bounded number of times.
+        # The record is only ever returned by the transaction that deleted it.
+        delays = iter(TAKE_RETRY_DELAYS)
+        while True:
+            try:
+                return consume(self._db().transaction())
+            except (Aborted, ValueError) as exc:
+                if not isinstance(exc, Aborted) and not isinstance(exc.__cause__, Aborted):
+                    raise
+                if self._get_sync(kind, key) is None:
+                    return None
+                delay = next(delays, None)
+                if delay is None:
+                    raise
+            # Jittered, so callers that collided do not all come back at the same moment.
+            time.sleep(delay * (0.5 + random.random()))
 
     def _delete_sync(self, kind: str, key: str) -> None:
         self._ref(kind, key).delete()
