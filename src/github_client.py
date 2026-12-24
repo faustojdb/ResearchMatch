@@ -84,9 +84,8 @@ class GitHubAppClient:
         if os.path.isfile(raw):
             with open(raw) as f:
                 return f.read()
-        raise ValueError(
-            f"GITHUB_APP_PRIVATE_KEY is neither PEM content nor a valid file path: {raw[:50]}..."
-        )
+        # The value is never quoted: it may be key material with a damaged first line.
+        raise ValueError("GITHUB_APP_PRIVATE_KEY is neither PEM content nor a valid file path.")
 
     def _generate_jwt(self) -> str:
         """Generate a JWT for GitHub App authentication (RS256, 10-min expiry)."""
