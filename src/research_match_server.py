@@ -7604,16 +7604,7 @@ async def research_match_confirm_contract(params: ConfirmContractInput, ctx: Con
         "confirmed_at": now,
     }
 
-    partner_slot = "b" if slot == "a" else "a"
-    partner_user = updated[f"confirmation_{partner_slot}_user_id"]
-    partner_confirmation = None
-    if partner_user:
-        partner_confirmation = {
-            "user_id": partner_user,
-            "git_commit_hash": updated[f"confirmation_{partner_slot}_git_hash"],
-            "repo_url": updated[f"confirmation_{partner_slot}_repo_url"],
-            "confirmed_at": updated[f"confirmation_{partner_slot}_at"],
-        }
+    partner_confirmation = _partner_confirmation(updated, slot)
 
     # GitHub App hook: auto-grant bilateral repo access on contract confirmation
     github_access = None
@@ -7648,6 +7639,25 @@ async def research_match_confirm_contract(params: ConfirmContractInput, ctx: Con
         result["github_access"] = github_access
 
     return json.dumps(result, indent=2)
+
+
+def _partner_confirmation(contract: Dict[str, Any], slot: str) -> Optional[Dict[str, Any]]:
+    """The other party's confirmation of a contract, or None while there is none.
+
+    A Firestore contract document has no ``confirmation_b_*`` fields until the second party
+    confirms (SQLite has the columns, holding NULL), so the fields are read with ``.get``:
+    indexing them made the first confirmation answer with an error after it had been saved.
+    """
+    partner_slot = "b" if slot == "a" else "a"
+    partner_user = contract.get(f"confirmation_{partner_slot}_user_id")
+    if not partner_user:
+        return None
+    return {
+        "user_id": partner_user,
+        "git_commit_hash": contract.get(f"confirmation_{partner_slot}_git_hash"),
+        "repo_url": contract.get(f"confirmation_{partner_slot}_repo_url"),
+        "confirmed_at": contract.get(f"confirmation_{partner_slot}_at"),
+    }
 
 
 # =============================================================================
@@ -7701,7 +7711,18 @@ async def research_match_connect_github(params: ConnectGitHubInput, ctx: Context
         })
 
     # Check if App is installed for this user
-    installation = github_client.find_installation_for_user(params.github_username)
+    try:
+        installation = github_client.find_installation_for_user(params.github_username)
+    except Exception as e:
+        # GitHub refused the App's own credentials or could not be reached: nothing the
+        # caller sent is wrong, and nothing was stored.
+        _logger.warning("GitHub App lookup failed in connect_github: %s", type(e).__name__)
+        return json.dumps({
+            "error": "Research Match could not reach its GitHub App, so no account was connected.",
+            "hint": ("This is a problem on the Research Match side (the GitHub App's credentials "
+                     "or GitHub itself), not with the username. Nothing was stored; try again "
+                     "later, or report it with research_match_report_bug."),
+        }, indent=2)
 
     if not installation:
         install_url = github_client.get_installation_url()
