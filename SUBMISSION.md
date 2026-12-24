@@ -66,7 +66,7 @@ URL `https://research-match-77626397872.us-central1.run.app`.
 2. **Build** the image from the release commit (the Dockerfile needs no change):
 
    ```bash
-   gcloud builds submit --tag us-central1-docker.pkg.dev/research-match-41e91/research-match/server:v3.5.2 .
+   gcloud builds submit --tag us-central1-docker.pkg.dev/research-match-41e91/research-match/server:v3.5.3 .
    ```
 
 3. **Deploy** with the three OAuth settings, keeping the existing ones, on a single
@@ -74,7 +74,7 @@ URL `https://research-match-77626397872.us-central1.run.app`.
 
    ```bash
    gcloud run deploy research-match --region us-central1 \
-     --image us-central1-docker.pkg.dev/research-match-41e91/research-match/server:v3.5.2 \
+     --image us-central1-docker.pkg.dev/research-match-41e91/research-match/server:v3.5.3 \
      --update-env-vars RESEARCH_MATCH_PUBLIC_URL=https://research-match-77626397872.us-central1.run.app,RESEARCH_MATCH_GOOGLE_CLIENT_ID=<client id> \
      --update-secrets RESEARCH_MATCH_GOOGLE_CLIENT_SECRET=research-match-google-client-secret:latest \
      --max-instances 1 --quiet
@@ -92,7 +92,7 @@ URL `https://research-match-77626397872.us-central1.run.app`.
      https://research-match-77626397872.us-central1.run.app/health
    ```
 
-   Expect `"version": "3.5.2"` and `"auth": "oauth"`. Anything else: stop here.
+   Expect `"version": "3.5.3"` and `"auth": "oauth"`. Anything else: stop here.
 
 5. **Open the service** — Cloud Run stops asking for a Google identity token, and the
    server's own OAuth becomes the only gate:
