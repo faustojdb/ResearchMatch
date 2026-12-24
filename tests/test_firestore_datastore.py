@@ -131,6 +131,8 @@ class TestCommits:
             "ofc_score": kwargs.get("ofc_score", 55.0),
             "is_latest": kwargs.get("is_latest", True),
         }
+        if "created_at" in kwargs:
+            commit["created_at"] = kwargs["created_at"]
         await ds.insert_commit(commit)
         return cid
 
@@ -224,13 +226,53 @@ class TestCommits:
         assert len(pool) == 2
         assert all(c["user_id"] != uid_a for c in pool)
 
-    async def test_search_commits_by_keywords_firestore_fallback(self, ds: FirestoreDataStore):
+    async def test_search_commits_by_keywords_matches_a_whole_domain(self, ds: FirestoreDataStore):
         uid = await self._make_user(ds, "searcher")
         await self._make_commit(ds, uid, domain="machine learning")
-        # Firestore fallback matches exact domain
         results = await ds.search_commits_by_keywords(["machine learning"], limit=5)
         assert len(results) >= 1
         assert results[0]["pseudonym"] == "searcher"
+
+    async def test_search_commits_by_keywords_matches_the_words_of_a_domain(self, ds: FirestoreDataStore):
+        """cold_search sends a query split into words; a multi-word domain must still match."""
+        uid = await self._make_user(ds, "searcher")
+        await self._make_commit(ds, uid, domain="Machine Learning")
+        results = await ds.search_commits_by_keywords(["machine", "learning"], limit=5)
+        assert [r["pseudonym"] for r in results] == ["searcher"]
+        assert "hypothesis" not in results[0], "only the fields a result shows are read"
+
+    async def test_search_commits_by_keywords_public_text_only(self, ds: FirestoreDataStore):
+        uid_a = await self._make_user(ds, "alice")
+        uid_b = await self._make_user(ds, "bob")
+        await self._make_commit(
+            ds, uid_a, domain="biology", subdomain="protein folding",
+            problem="Fold families are too small.", hypothesis="A zeppelin kernel helps.",
+        )
+        await self._make_commit(ds, uid_b, domain="history", subdomain="charters", problem="Dating.")
+
+        assert [r["pseudonym"] for r in await ds.search_commits_by_keywords(["folding"])] == ["alice"]
+        assert [r["pseudonym"] for r in await ds.search_commits_by_keywords(["fold", "biology"])] == ["alice"]
+        assert await ds.search_commits_by_keywords(["folding", "charters"]) == [], "all keywords are required"
+        assert await ds.search_commits_by_keywords(["zeppelin"]) == [], "the hypothesis is not searched"
+
+    async def test_search_commits_by_keywords_latest_version_newest_first(self, ds: FirestoreDataStore):
+        uid_a = await self._make_user(ds, "alice")
+        uid_b = await self._make_user(ds, "bob")
+        await self._make_commit(
+            ds, uid_a, domain="optics", version=1, is_latest=False, created_at="2026-01-01T00:00:00+00:00",
+        )
+        await self._make_commit(
+            ds, uid_a, domain="quantum optics", version=2, created_at="2026-02-01T00:00:00+00:00",
+        )
+        await self._make_commit(
+            ds, uid_b, domain="nonlinear optics", created_at="2026-03-01T00:00:00+00:00",
+        )
+
+        results = await ds.search_commits_by_keywords(["optics"], limit=5)
+        assert [(r["pseudonym"], r["domain"]) for r in results] == [
+            ("bob", "nonlinear optics"), ("alice", "quantum optics"),
+        ]
+        assert [r["pseudonym"] for r in await ds.search_commits_by_keywords(["optics"], limit=1)] == ["bob"]
 
     async def test_submit_commit_and_mark_latest(self, ds: FirestoreDataStore):
         uid = await self._make_user(ds)

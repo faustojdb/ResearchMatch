@@ -53,6 +53,29 @@ def _doc_to_record(doc_snapshot) -> Record:
     return data or {}
 
 
+# What a keyword search may match on: the fields a search result also shows. The
+# hypothesis is left out on purpose — matching on a field that is never returned would
+# let anyone probe unpublished hypotheses one word at a time.
+_SEARCHABLE_COMMIT_FIELDS = ("domain", "subdomain", "problem")
+
+# Firestore has no full-text search, so the keyword search reads the latest commit of
+# every user and filters here. This caps how many documents one search may read.
+_SEARCH_SCAN_LIMIT = 2000
+
+
+def _commit_matches_keywords(record: Record, keywords: list[str]) -> bool:
+    """True when every keyword occurs, case-insensitively, in the commit's public text.
+
+    The same rule as the SQLite search (all keywords, substring match), over
+    ``_SEARCHABLE_COMMIT_FIELDS``. No keywords means no match, never "everything".
+    """
+    wanted = [kw.strip().lower() for kw in keywords if kw and kw.strip()]
+    if not wanted:
+        return False
+    text = " ".join(str(record.get(field) or "") for field in _SEARCHABLE_COMMIT_FIELDS).lower()
+    return all(kw in text for kw in wanted)
+
+
 class FirestoreDataStore(DataStore):
     """Firestore + Algolia implementation of the DataStore protocol."""
 
@@ -389,31 +412,38 @@ class FirestoreDataStore(DataStore):
             except Exception as e:
                 logger.warning("Algolia search failed, falling back to Firestore: %s", e)
 
-        # Fallback: Firestore (limited — no full-text, just domain match)
-        results: list[Record] = []
-        for kw in keywords:
-            docs = list(
-                self._commits_ref()
-                .where(filter=FieldFilter("domain", "==", kw.lower()))
-                .limit(limit)
-                .stream()
+        # Firestore: no full-text search, so read the latest commit of each user (only the
+        # fields needed) and match the keywords here.
+        fields = list(_SEARCHABLE_COMMIT_FIELDS) + ["user_id", "overall_solidity", "created_at"]
+        docs = (
+            self._commits_ref()
+            .where(filter=FieldFilter("is_latest", "==", True))
+            .select(fields)
+            .limit(_SEARCH_SCAN_LIMIT)
+            .stream()
+        )
+        scanned = 0
+        matches: list[Record] = []
+        for doc in docs:
+            scanned += 1
+            rec = _doc_to_record(doc)
+            if _commit_matches_keywords(rec, keywords):
+                matches.append(rec)
+        if scanned >= _SEARCH_SCAN_LIMIT:
+            logger.warning(
+                "Keyword search read the first %d latest commits only; later ones were not searched",
+                _SEARCH_SCAN_LIMIT,
             )
-            for doc in docs:
-                rec = _doc_to_record(doc)
-                # Join pseudonym
-                user_id = rec.get("user_id", "")
-                pseudonym = await self.get_user_pseudonym(user_id)
-                rec["pseudonym"] = pseudonym or ""
-                results.append(rec)
-        # Deduplicate by id
-        seen = set()
-        unique = []
-        for r in results:
-            rid = r.get("id", "")
-            if rid not in seen:
-                seen.add(rid)
-                unique.append(r)
-        return unique[:limit]
+
+        matches.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+        matches = matches[:limit]
+        pseudonyms: dict[str, str] = {}
+        for rec in matches:
+            user_id = rec.get("user_id", "")
+            if user_id not in pseudonyms:
+                pseudonyms[user_id] = await self.get_user_pseudonym(user_id) or ""
+            rec["pseudonym"] = pseudonyms[user_id]
+        return matches
 
     async def count_commits(self) -> int:
         return len(list(self._commits_ref().select([]).stream()))
